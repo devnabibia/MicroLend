@@ -57,6 +57,10 @@ import (
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"cloud.google.com/go/firestore"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 //go:embed migrations/001_normalized_schema.sql
@@ -165,6 +169,7 @@ type Store struct {
 	rSeq      int
 	path      string
 	db        *sql.DB
+	firestore  *firestore.Client
 	users     map[string]*User
 	uSeq      int
 	auditLog  []AuditEntry
@@ -219,6 +224,15 @@ func (st *Store) save() error {
 	if err != nil {
 		return fmt.Errorf("serialize application state: %w", err)
 	}
+	if st.firestore != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_, err := st.firestore.Collection("microlend").Doc("state").Set(ctx, map[string]any{
+			"payload": string(data), "updated_at": firestore.ServerTimestamp,
+		})
+		if err != nil { return fmt.Errorf("persist Firestore state: %w", err) }
+		return nil
+	}
 	if st.db != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -249,7 +263,16 @@ func (st *Store) save() error {
 func (st *Store) load() error {
 	var data []byte
 	var err error
-	if st.db != nil {
+	if st.firestore != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		doc, getErr := st.firestore.Collection("microlend").Doc("state").Get(ctx)
+		if status.Code(getErr) == codes.NotFound { return nil }
+		if getErr != nil { return fmt.Errorf("read Firestore state: %w", getErr) }
+		payload, ok := doc.Data()["payload"].(string)
+		if !ok { return fmt.Errorf("Firestore state document has no valid payload") }
+		data = []byte(payload)
+	} else if st.db != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		err = st.db.QueryRowContext(ctx, "SELECT payload FROM microlend_state WHERE id = 1").Scan(&data)
@@ -578,6 +601,17 @@ func sortUsers(u []*User) {
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		if s.st.firestore != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			_, err := s.st.firestore.Collection("microlend").Doc("state").Get(ctx)
+			if err != nil && status.Code(err) != codes.NotFound {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status":"unavailable","database":"disconnected"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status":"ok","database":"firestore"})
+			return
+		}
 		if s.st.db != nil {
 			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 			defer cancel()
@@ -1366,7 +1400,19 @@ func main() {
 		dataFile = "data.json"
 	}
 	st := NewStore(dataFile)
-	if databaseURL := strings.TrimSpace(os.Getenv("DATABASE_URL")); databaseURL != "" {
+	if serviceAccount := strings.TrimSpace(os.Getenv("FIREBASE_SERVICE_ACCOUNT_JSON")); serviceAccount != "" {
+		projectID := strings.TrimSpace(os.Getenv("FIREBASE_PROJECT_ID"))
+		if projectID == "" { log.Fatal("FIREBASE_PROJECT_ID is required when Firebase credentials are configured") }
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		client, err := firestore.NewClient(ctx, projectID, option.WithCredentialsJSON([]byte(serviceAccount)))
+		if err != nil { cancel(); log.Fatalf("configure Firebase Firestore: %v", err) }
+		if _, err := client.Collection("microlend").Doc("state").Get(ctx); err != nil && status.Code(err) != codes.NotFound {
+			cancel(); log.Fatalf("connect to Firebase Firestore: %v", err)
+		}
+		cancel()
+		st.firestore = client
+		log.Printf("Firebase Firestore persistence enabled")
+	} else if databaseURL := strings.TrimSpace(os.Getenv("DATABASE_URL")); databaseURL != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		db, err := sql.Open("pgx", databaseURL)
 		if err != nil {
@@ -1387,7 +1433,7 @@ func main() {
 		st.db = db
 		log.Printf("PostgreSQL persistence enabled")
 	} else {
-		log.Printf("WARNING: DATABASE_URL is not set; using local JSON persistence")
+		log.Printf("WARNING: Firebase is not configured; using local JSON persistence")
 	}
 	if err := st.load(); err != nil {
 		log.Fatalf("loading application state: %v", err)
