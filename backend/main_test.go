@@ -425,7 +425,7 @@ func TestAuthMutationsRollbackOnPersistenceFailure(t *testing.T) {
 	oldHash := officer.PasswordHash
 	st.mu.RUnlock()
 
-	if code, _ := c.do("PATCH", "/api/users/"+officerID+"/active", admin, map[string]bool{"active": false}); code != http.StatusServiceUnavailable {
+	if code, _ := c.do("POST", "/api/users/"+officerID+"/active", admin, map[string]bool{"active": false}); code != http.StatusServiceUnavailable {
 		t.Fatalf("failed active update want 503 got %d", code)
 	}
 	if code, _ := c.do("POST", "/api/auth/change-password", admin, map[string]string{"current": "adminpass1", "new": "newpassword123"}); code != http.StatusServiceUnavailable {
