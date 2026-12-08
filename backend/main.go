@@ -40,7 +40,10 @@
 package main
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"embed"
 	"errors"
 	"fmt"
 	"log"
@@ -52,7 +55,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
+
+//go:embed migrations/001_normalized_schema.sql
+var migrationFS embed.FS
 
 // ---------------------------------------------------------------------------
 // Models
@@ -156,6 +164,7 @@ type Store struct {
 	lSeq      int
 	rSeq      int
 	path      string
+	db        *sql.DB
 	users     map[string]*User
 	uSeq      int
 	auditLog  []AuditEntry
@@ -188,11 +197,9 @@ type snapshot struct {
 	ASeq      int          `json:"a_seq"`
 }
 
-// save must be called with the write lock held.
-func (st *Store) save() {
-	if st.path == "" {
-		return
-	}
+// snapshotBytesLocked serializes the complete in-memory state. The caller must
+// hold at least the read lock for the duration of this call.
+func (st *Store) snapshotBytesLocked() ([]byte, error) {
 	snap := snapshot{BSeq: st.bSeq, LSeq: st.lSeq, RSeq: st.rSeq, USeq: st.uSeq, ASeq: st.aSeq, Audit: st.auditLog}
 	for _, u := range st.users {
 		snap.Users = append(snap.Users, userRecord{User: *u, PasswordHash: u.PasswordHash})
@@ -203,31 +210,72 @@ func (st *Store) save() {
 	for _, l := range st.loans {
 		snap.Loans = append(snap.Loans, loanRecord{Loan: *l, Schedule: l.Schedule, Repayments: l.Repayments})
 	}
-	data, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		log.Printf("persist: %v", err)
-		return
-	}
-	tmp := st.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		log.Printf("persist: %v", err)
-		return
-	}
-	if err := os.Rename(tmp, st.path); err != nil {
-		log.Printf("persist: %v", err)
-	}
+	return json.Marshal(snap)
 }
 
-func (st *Store) load() error {
+// save must be called with the write lock held.
+func (st *Store) save() error {
+	data, err := st.snapshotBytesLocked()
+	if err != nil {
+		return fmt.Errorf("serialize application state: %w", err)
+	}
+	if st.db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := st.db.ExecContext(ctx, `
+			INSERT INTO microlend_state (id, payload, updated_at)
+			VALUES (1, $1::jsonb, NOW())
+			ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
+		`, string(data))
+		if err != nil {
+			return fmt.Errorf("persist PostgreSQL state: %w", err)
+		}
+		return nil
+	}
 	if st.path == "" {
 		return nil
 	}
-	data, err := os.ReadFile(st.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	tmp := st.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("write state snapshot: %w", err)
 	}
-	if err != nil {
-		return err
+	if err := os.Rename(tmp, st.path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace state snapshot: %w", err)
+	}
+	return nil
+}
+
+func (st *Store) load() error {
+	var data []byte
+	var err error
+	if st.db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err = st.db.QueryRowContext(ctx, "SELECT payload FROM microlend_state WHERE id = 1").Scan(&data)
+		if errors.Is(err, sql.ErrNoRows) {
+			// Restore from normalized records when the legacy snapshot is absent.
+			// Fail closed if the relational data is incomplete or inconsistent.
+			_, restoreErr := loadNormalizedState(ctx, st)
+			if restoreErr != nil {
+				return fmt.Errorf("restore normalized PostgreSQL state: %w", restoreErr)
+			}
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read PostgreSQL state: %w", err)
+		}
+	} else {
+		if st.path == "" {
+			return nil
+		}
+		data, err = os.ReadFile(st.path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 	var snap snapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
@@ -274,7 +322,7 @@ func parseDate(s string) (time.Time, error) {
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type, Authorization", "application/json")
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
@@ -530,7 +578,17 @@ func sortUsers(u []*User) {
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]string{"status": "ok"})
+		if s.st.db != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+			defer cancel()
+			if err := s.st.db.PingContext(ctx); err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "database": "disconnected"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "connected"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "file"})
 	})
 
 	mux.HandleFunc("POST /auth/login", s.login)
@@ -651,6 +709,8 @@ func (s *Server) createBorrower(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	oldBSeq, oldASeq := s.st.bSeq, s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.st.bSeq++
 	b := &Borrower{
 		ID: fmt.Sprintf("B-%d", s.st.bSeq), FullName: in.FullName, NationalID: in.NationalID,
@@ -658,7 +718,24 @@ func (s *Server) createBorrower(w http.ResponseWriter, r *http.Request) {
 	}
 	s.st.borrowers[b.ID] = b
 	s.audit(r, "borrower.create", b.ID, b.FullName)
-	s.st.save()
+	var saveErr error
+	if s.st.db != nil {
+		var payload []byte
+		payload, saveErr = s.st.snapshotBytesLocked()
+		if saveErr == nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			saveErr = persistBorrowerAndSnapshotTx(ctx, s.st.db, b, payload)
+			cancel()
+		}
+	} else {
+		saveErr = s.st.save()
+	}
+	if saveErr != nil {
+		delete(s.st.borrowers, b.ID)
+		s.st.bSeq, s.st.aSeq, s.st.auditLog = oldBSeq, oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "borrower was not saved")
+		return
+	}
 	writeJSON(w, 201, b)
 }
 
@@ -771,6 +848,8 @@ func (s *Server) applyLoan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	oldLSeq, oldASeq := s.st.lSeq, s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.st.lSeq++
 	l := &Loan{
 		ID: fmt.Sprintf("L-%d", s.st.lSeq), BorrowerID: in.BorrowerID, Principal: round2(in.Principal),
@@ -781,7 +860,24 @@ func (s *Server) applyLoan(w http.ResponseWriter, r *http.Request) {
 	}
 	s.st.loans[l.ID] = l
 	s.audit(r, "loan.apply", l.ID, fmt.Sprintf("borrower %s, principal %.2f", l.BorrowerID, l.Principal))
-	s.st.save()
+	var saveErr error
+	if s.st.db != nil {
+		var payload []byte
+		payload, saveErr = s.st.snapshotBytesLocked()
+		if saveErr == nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			saveErr = persistLoanAndSnapshotTx(ctx, s.st.db, s.st.borrowers[l.BorrowerID], l, payload)
+			cancel()
+		}
+	} else {
+		saveErr = s.st.save()
+	}
+	if saveErr != nil {
+		delete(s.st.loans, l.ID)
+		s.st.lSeq, s.st.aSeq, s.st.auditLog = oldLSeq, oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "loan application was not saved")
+		return
+	}
 	writeJSON(w, 201, l)
 }
 
@@ -826,10 +922,18 @@ func (s *Server) approveLoan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "four-eyes rule: you cannot approve a loan you created")
 		return
 	}
+	oldLoan := cloneLoanForRollback(l)
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	now := time.Now().UTC()
 	l.Status, l.ApprovedAt, l.ApprovedBy = StatusApproved, &now, userFrom(r).Username
 	s.audit(r, "loan.approve", l.ID, "")
-	s.st.save()
+	if err := s.saveLoanMutationLocked(l); err != nil {
+		*l = oldLoan
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "loan approval was not saved")
+		return
+	}
 	writeJSON(w, 200, l)
 }
 
@@ -854,9 +958,17 @@ func (s *Server) rejectLoan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "only pending loans can be rejected (current status: "+string(l.Status)+")")
 		return
 	}
+	oldLoan := cloneLoanForRollback(l)
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	l.Status, l.RejectionReason = StatusRejected, in.Reason
 	s.audit(r, "loan.reject", l.ID, in.Reason)
-	s.st.save()
+	if err := s.saveLoanMutationLocked(l); err != nil {
+		*l = oldLoan
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "loan rejection was not saved")
+		return
+	}
 	writeJSON(w, 200, l)
 }
 
@@ -890,6 +1002,9 @@ func (s *Server) disburseLoan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "only approved loans can be disbursed (current status: "+string(l.Status)+")")
 		return
 	}
+	oldLoan := cloneLoanForRollback(l)
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	l.Schedule = buildSchedule(l, start)
 	for i := range l.Schedule {
 		l.Schedule[i].LastAccrual = l.Schedule[i].DueDate
@@ -897,7 +1012,12 @@ func (s *Server) disburseLoan(w http.ResponseWriter, r *http.Request) {
 	t := start
 	l.Status, l.DisbursedAt, l.DisbursedBy = StatusActive, &t, userFrom(r).Username
 	s.audit(r, "loan.disburse", l.ID, fmt.Sprintf("%.2f on %s", l.Principal, start.Format("2006-01-02")))
-	s.st.save()
+	if err := s.saveLoanMutationLocked(l); err != nil {
+		*l = oldLoan
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "loan disbursement was not saved")
+		return
+	}
 	writeJSON(w, 200, map[string]any{"loan": l, "schedule": view(l, today()).Schedule})
 }
 
@@ -984,6 +1104,9 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	oldLoan := cloneLoanForRollback(l)
+	oldRepaymentSeq, oldAuditSeq := s.st.rSeq, s.st.aSeq
+	oldAuditLog := append([]AuditEntry(nil), s.st.auditLog...)
 	accrue(l, paidAt)
 	refresh(l, paidAt)
 	var totalOwed float64
@@ -1018,7 +1141,40 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 		now := time.Now().UTC()
 		l.Status, l.CompletedAt = StatusCompleted, &now
 	}
-	s.st.save()
+	if s.st.db != nil {
+		borrower := s.st.borrowers[l.BorrowerID]
+		if borrower == nil {
+			*l = oldLoan
+			s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+			s.st.auditLog = oldAuditLog
+			writeErr(w, http.StatusInternalServerError, "loan borrower record is missing")
+			return
+		}
+		payload, err := s.st.snapshotBytesLocked()
+		if err != nil {
+			*l = oldLoan
+			s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+			s.st.auditLog = oldAuditLog
+			writeErr(w, http.StatusInternalServerError, "repayment could not be serialized")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		err = persistLoanAndSnapshotTx(ctx, s.st.db, borrower, l, payload)
+		cancel()
+		if err != nil {
+			*l = oldLoan
+			s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+			s.st.auditLog = oldAuditLog
+			writeErr(w, http.StatusServiceUnavailable, "repayment was not saved; no changes were committed")
+			return
+		}
+	} else if err := s.st.save(); err != nil {
+		*l = oldLoan
+		s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+		s.st.auditLog = oldAuditLog
+		writeErr(w, http.StatusServiceUnavailable, "repayment was not saved; no changes were committed")
+		return
+	}
 	writeJSON(w, 201, map[string]any{"repayment": rep, "loan_status": l.Status})
 }
 
@@ -1166,6 +1322,40 @@ func (s *Server) portfolio(w http.ResponseWriter, r *http.Request) {
 
 // ---------------------------------------------------------------------------
 
+
+func applyMigrations(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)
+	`); err != nil {
+		return fmt.Errorf("create migration ledger: %w", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil { return err }
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(2026120801)"); err != nil {
+		return fmt.Errorf("lock migrations: %w", err)
+	}
+	var applied bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 1)").Scan(&applied); err != nil {
+		return err
+	}
+	if !applied {
+		sqlBytes, err := migrationFS.ReadFile("migrations/001_normalized_schema.sql")
+		if err != nil { return fmt.Errorf("read migration 1: %w", err) }
+		if _, err := tx.ExecContext(ctx, string(sqlBytes)); err != nil {
+			return fmt.Errorf("apply migration 1: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (version) VALUES (1)"); err != nil {
+			return fmt.Errorf("record migration 1: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil { return fmt.Errorf("commit migrations: %w", err) }
+	return nil
+}
+
 func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -1176,15 +1366,56 @@ func main() {
 		dataFile = "data.json"
 	}
 	st := NewStore(dataFile)
+	if databaseURL := strings.TrimSpace(os.Getenv("DATABASE_URL")); databaseURL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		db, err := sql.Open("pgx", databaseURL)
+		if err != nil {
+			cancel()
+			log.Fatalf("configure PostgreSQL: %v", err)
+		}
+		if err := db.PingContext(ctx); err != nil {
+			cancel()
+			log.Fatalf("connect to PostgreSQL: %v", err)
+		}
+		if err := applyMigrations(ctx, db); err != nil {
+			cancel()
+			log.Fatalf("initialize PostgreSQL schema: %v", err)
+		}
+		cancel()
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		st.db = db
+		log.Printf("PostgreSQL persistence enabled")
+	} else {
+		log.Printf("WARNING: DATABASE_URL is not set; using local JSON persistence")
+	}
 	if err := st.load(); err != nil {
-		log.Fatalf("loading %s: %v", dataFile, err)
+		log.Fatalf("loading application state: %v", err)
+	}
+	if len(os.Args) > 1 && os.Args[1] == "--backfill-normalized" {
+		if st.db == nil {
+			log.Fatal("--backfill-normalized requires DATABASE_URL; no data was changed")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		err := backfillNormalized(ctx, st.db, st)
+		cancel()
+		if err != nil {
+			log.Fatalf("normalized data backfill failed (safe to rerun): %v", err)
+		}
+		log.Printf("normalized data backfill complete: %d borrowers, %d loans, %d users, %d audit events; legacy snapshot retained",
+			len(st.borrowers), len(st.loans), len(st.users), len(st.auditLog))
+		return
 	}
 	user, pass := os.Getenv("ADMIN_USERNAME"), os.Getenv("ADMIN_PASSWORD")
 	if user == "" {
 		user = "admin"
 	}
 	if pass == "" {
+		if strings.EqualFold(os.Getenv("APP_ENV"), "production") {
+			log.Fatal("ADMIN_PASSWORD must be set when APP_ENV=production")
+		}
 		pass = "admin12345"
+		log.Printf("WARNING: using the development admin password; set ADMIN_PASSWORD before exposing this service")
 	}
 	if ensureAdmin(st, user, pass) {
 		log.Printf("created initial admin account %q - change this password immediately (set ADMIN_PASSWORD to choose one)", user)

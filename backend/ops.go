@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net/http"
@@ -80,6 +81,25 @@ func rebuild(l *Loan) {
 	}
 }
 
+// saveLoanMutationLocked persists a loan mutation and its audit snapshot together.
+// The caller must hold the store write lock.
+func (s *Server) saveLoanMutationLocked(l *Loan) error {
+	if s.st.db == nil {
+		return s.st.save()
+	}
+	b := s.st.borrowers[l.BorrowerID]
+	if b == nil {
+		return fmt.Errorf("borrower %s not found for loan %s", l.BorrowerID, l.ID)
+	}
+	payload, err := s.st.snapshotBytesLocked()
+	if err != nil {
+		return fmt.Errorf("serialize application state: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return persistLoanAndSnapshotTx(ctx, s.st.db, b, l, payload)
+}
+
 // ---------------------------------------------------------------------------
 // Repayment reversal (manager+)
 // ---------------------------------------------------------------------------
@@ -122,11 +142,19 @@ func (s *Server) reverseRepayment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "repayment is already reversed")
 		return
 	}
+	oldLoan := cloneLoanForRollback(l)
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	now := time.Now().UTC()
 	rp.Reversed, rp.ReversedAt, rp.ReversedBy, rp.ReverseReason = true, &now, userFrom(r).Username, in.Reason
 	rebuild(l)
 	s.audit(r, "repayment.reverse", l.ID, fmt.Sprintf("%s %.2f: %s", rp.ID, rp.Amount, in.Reason))
-	s.st.save()
+	if err := s.saveLoanMutationLocked(l); err != nil {
+		*l = oldLoan
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "repayment reversal was not saved; no changes were committed")
+		return
+	}
 	writeJSON(w, 200, map[string]any{"repayment": rp, "loan_status": l.Status})
 }
 
@@ -158,11 +186,19 @@ func (s *Server) writeOff(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "only active loans can be written off (current status: "+string(l.Status)+")")
 		return
 	}
+	oldLoan := cloneLoanForRollback(l)
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	d := today()
 	t := track(l, d)
 	l.Status, l.WrittenOffAt, l.WriteOffReason, l.WriteOffAmount = StatusWrittenOff, &d, in.Reason, t.TotalOutstanding
 	s.audit(r, "loan.writeoff", l.ID, fmt.Sprintf("%.2f: %s", t.TotalOutstanding, in.Reason))
-	s.st.save()
+	if err := s.saveLoanMutationLocked(l); err != nil {
+		*l = oldLoan
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "loan write-off was not saved; no changes were committed")
+		return
+	}
 	writeJSON(w, 200, l)
 }
 

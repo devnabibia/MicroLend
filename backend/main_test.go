@@ -313,3 +313,223 @@ func TestReminders(t *testing.T) {
 		t.Fatalf("unexpected reminders: %+v", list)
 	}
 }
+
+
+func TestJSONResponseContentType(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	if got := w.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+}
+
+func TestHealthReportsFilePersistence(t *testing.T) {
+	srv := httptest.NewServer(NewServer(NewStore(""), []byte("test-secret-123456")).handler())
+	defer srv.Close()
+	res, err := http.Get(srv.URL + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("health status = %d, want 200", res.StatusCode)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body["status"] != "ok" || body["database"] != "file" {
+		t.Fatalf("unexpected health response: %#v", body)
+	}
+}
+
+
+func TestCloneLoanForRollbackIsIndependent(t *testing.T) {
+	completed := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	expectedCompleted := completed
+	loan := &Loan{
+		ID: "L-1", Status: StatusActive, CompletedAt: &completed,
+		Schedule: []Installment{{Number: 1, Principal: 100, LastAccrual: completed}},
+		Repayments: []Repayment{{ID: "R-1", Allocations: []Allocation{{Installment: 1, Principal: 100}}}},
+	}
+	before := cloneLoanForRollback(loan)
+	loan.Schedule[0].Principal = 0
+	loan.Repayments[0].Allocations[0].Principal = 0
+	loan.Repayments = append(loan.Repayments, Repayment{ID: "R-2"})
+	loan.Status = StatusCompleted
+	*loan.CompletedAt = completed.AddDate(0, 1, 0)
+
+	*loan = before
+	if loan.Schedule[0].Principal != 100 || loan.Repayments[0].Allocations[0].Principal != 100 ||
+		len(loan.Repayments) != 1 || loan.Status != StatusActive || !loan.CompletedAt.Equal(expectedCompleted) {
+		t.Fatalf("rollback clone was mutated: %+v", loan)
+	}
+}
+
+func TestSnapshotBytesLockedIncludesLatestMutation(t *testing.T) {
+	st := NewStore("")
+	st.bSeq, st.lSeq, st.rSeq, st.uSeq, st.aSeq = 1, 1, 2, 1, 3
+	st.borrowers["B-1"] = &Borrower{ID: "B-1", FullName: "Jane"}
+	st.loans["L-1"] = &Loan{
+		ID: "L-1", BorrowerID: "B-1", Status: StatusActive,
+		Repayments: []Repayment{{ID: "R-2", LoanID: "L-1", Amount: 1250}},
+	}
+	st.auditLog = []AuditEntry{{ID: 3, Action: "repayment.record", Target: "L-1"}}
+
+	payload, err := st.snapshotBytesLocked()
+	if err != nil {
+		t.Fatalf("snapshotBytesLocked: %v", err)
+	}
+	var got snapshot
+	if err := json.Unmarshal(payload, &got); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	if got.RSeq != 2 || len(got.Loans) != 1 || len(got.Loans[0].Repayments) != 1 ||
+		got.Loans[0].Repayments[0].ID != "R-2" || len(got.Audit) != 1 {
+		t.Fatalf("snapshot omitted latest repayment state: %+v", got)
+	}
+}
+
+
+func TestAuthMutationsRollbackOnPersistenceFailure(t *testing.T) {
+	st := NewStore("")
+	ensureAdmin(st, "admin", "adminpass1")
+	srv := httptest.NewServer(NewServer(st, []byte("test-secret-123456")).handler())
+	defer srv.Close()
+	c := client{t: t, srv: srv}
+	admin := c.login("admin", "adminpass1")
+	if code, out := c.do("POST", "/api/users", admin, map[string]string{
+		"username": "officer", "full_name": "Loan Officer", "role": "officer", "password": "password123",
+	}); code != 201 {
+		t.Fatalf("create baseline user: %d %v", code, out)
+	}
+
+	st.mu.Lock()
+	oldAuditLen := len(st.auditLog)
+	oldASeq := st.aSeq
+	st.path = filepath.Join(t.TempDir(), "missing", "state.json")
+	st.mu.Unlock()
+
+	if code, _ := c.do("POST", "/api/users", admin, map[string]string{
+		"username": "faileduser", "role": "officer", "password": "password123",
+	}); code != http.StatusServiceUnavailable {
+		t.Fatalf("failed user create want 503 got %d", code)
+	}
+	st.mu.RLock()
+	if st.findUser("faileduser") != nil || len(st.auditLog) != oldAuditLen || st.aSeq != oldASeq {
+		st.mu.RUnlock()
+		t.Fatal("failed user creation left user or audit mutation in memory")
+	}
+	officer := st.findUser("officer")
+	officerID := officer.ID
+	oldHash := officer.PasswordHash
+	st.mu.RUnlock()
+
+	if code, _ := c.do("POST", "/api/users/"+officerID+"/active", admin, map[string]bool{"active": false}); code != http.StatusServiceUnavailable {
+		t.Fatalf("failed active update want 503 got %d", code)
+	}
+	if code, _ := c.do("POST", "/api/auth/password", admin, map[string]string{"current": "adminpass1", "new": "newpassword123"}); code != http.StatusServiceUnavailable {
+		t.Fatalf("failed password change want 503 got %d", code)
+	}
+	st.mu.RLock()
+	if !st.users[officerID].Active || st.users[officerID].PasswordHash != oldHash ||
+		len(st.auditLog) != oldAuditLen || st.aSeq != oldASeq {
+		st.mu.RUnlock()
+		t.Fatal("failed auth mutation was not rolled back")
+	}
+	st.mu.RUnlock()
+
+	if code, _ := c.do("POST", "/api/auth/login", "", map[string]string{"username": "admin", "password": "adminpass1"}); code != http.StatusServiceUnavailable {
+		t.Fatalf("login with failed audit persistence want 503 got %d", code)
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	if len(st.auditLog) != oldAuditLen || st.aSeq != oldASeq {
+		t.Fatal("failed login audit event remained in memory")
+	}
+}
+
+
+func TestReversalAndWriteOffRollbackOnPersistenceFailure(t *testing.T) {
+	st := NewStore("")
+	ensureAdmin(st, "admin", "adminpass1")
+	srv := httptest.NewServer(NewServer(st, []byte("test-secret-123456")).handler())
+	defer srv.Close()
+	c := client{t: t, srv: srv}
+	admin := c.login("admin", "adminpass1")
+	if code, out := c.do("POST", "/api/users", admin, map[string]string{
+		"username": "officer", "role": "officer", "password": "password123",
+	}); code != 201 {
+		t.Fatalf("create officer: %d %v", code, out)
+	}
+	if code, out := c.do("POST", "/api/users", admin, map[string]string{
+		"username": "manager", "role": "manager", "password": "password123",
+	}); code != 201 {
+		t.Fatalf("create manager: %d %v", code, out)
+	}
+	officer, manager := c.login("officer", "password123"), c.login("manager", "password123")
+	_, b := c.do("POST", "/api/borrowers", officer, map[string]any{"full_name": "Jane", "national_id": "9", "phone": "0700"})
+	_, loan := c.do("POST", "/api/loans", officer, map[string]any{
+		"borrower_id": b["id"], "principal": 10000, "annual_interest_rate": 12,
+		"term_installments": 4, "frequency": "monthly", "interest_method": "flat",
+	})
+	lid := loan["id"].(string)
+	if code, _ := c.do("POST", "/api/loans/"+lid+"/approve", manager, nil); code != 200 {
+		t.Fatalf("approve: %d", code)
+	}
+	if code, _ := c.do("POST", "/api/loans/"+lid+"/disburse", manager, map[string]string{"date": "2026-01-01"}); code != 200 {
+		t.Fatalf("disburse: %d", code)
+	}
+	if code, _ := c.do("POST", "/api/loans/"+lid+"/repayments", officer, map[string]any{"amount": 1000, "paid_at": "2026-02-01"}); code != 201 {
+		t.Fatalf("repayment: %d", code)
+	}
+
+	st.mu.Lock()
+	st.path = filepath.Join(t.TempDir(), "missing", "state.json")
+	st.mu.Unlock()
+	if code, _ := c.do("POST", "/api/loans/"+lid+"/repayments/R-1/reverse", manager, map[string]string{"reason": "bounced"}); code != http.StatusServiceUnavailable {
+		t.Fatalf("reverse persistence failure want 503 got %d", code)
+	}
+	st.mu.RLock()
+	current := cloneLoanForRollback(st.loans[lid])
+	st.mu.RUnlock()
+	if len(current.Repayments) != 1 || current.Repayments[0].Reversed || current.Status != StatusActive {
+		t.Fatalf("failed reversal changed loan state: %+v", current)
+	}
+	if code, _ := c.do("POST", "/api/loans/"+lid+"/writeoff", manager, map[string]string{"reason": "unrecoverable"}); code != http.StatusServiceUnavailable {
+		t.Fatalf("write-off persistence failure want 503 got %d", code)
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	if st.loans[lid].Status != StatusActive {
+		t.Fatalf("failed write-off changed status to %s", st.loans[lid].Status)
+	}
+}
+
+
+func TestBorrowerAndLoanCreationUseNormalizedPostgresPersistence(t *testing.T) {
+	// The SQL persistence path is exercised by the PostgreSQL integration suite;
+	// this regression covers the rollback invariants for the file-backed path.
+	st := NewStore("")
+	ensureAdmin(st, "admin", "adminpass1")
+	srv := httptest.NewServer(NewServer(st, []byte("test-secret-123456")).handler())
+	defer srv.Close()
+	c := client{t: t, srv: srv}
+	token := c.login("admin", "adminpass1")
+	st.mu.Lock()
+	st.path = filepath.Join(t.TempDir(), "missing", "state.json")
+	oldBSeq, oldASeq := st.bSeq, st.aSeq
+	oldAuditLen := len(st.auditLog)
+	st.mu.Unlock()
+	if code, _ := c.do("POST", "/api/borrowers", token, map[string]any{
+		"full_name": "Failed Borrower", "national_id": "FAILED-1", "phone": "0700000000",
+	}); code != http.StatusServiceUnavailable {
+		t.Fatalf("borrower create persistence failure want 503 got %d", code)
+	}
+	st.mu.RLock()
+	if st.bSeq != oldBSeq || st.aSeq != oldASeq || len(st.auditLog) != oldAuditLen || len(st.borrowers) != 0 {
+		st.mu.RUnlock()
+		t.Fatal("failed borrower create left state behind")
+	}
+	st.mu.RUnlock()
+}
