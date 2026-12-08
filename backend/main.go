@@ -1031,7 +1031,8 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 	}
 
 	oldLoan := cloneLoanForRollback(l)
-	oldRepaymentSeq, oldAuditSeq, oldAuditLen := s.st.rSeq, s.st.aSeq, len(s.st.auditLog)
+	oldRepaymentSeq, oldAuditSeq := s.st.rSeq, s.st.aSeq
+	oldAuditLog := append([]AuditEntry(nil), s.st.auditLog...)
 	accrue(l, paidAt)
 	refresh(l, paidAt)
 	var totalOwed float64
@@ -1068,15 +1069,20 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.st.db != nil {
 		borrower := s.st.borrowers[l.BorrowerID]
+		if borrower == nil {
+			*l = oldLoan
+			s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+			s.st.auditLog = oldAuditLog
+			writeErr(w, http.StatusInternalServerError, "loan borrower record is missing")
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		err := persistLoanTx(ctx, s.st.db, borrower, l)
 		cancel()
 		if err != nil {
 			*l = oldLoan
 			s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
-			if oldAuditLen <= len(s.st.auditLog) {
-				s.st.auditLog = s.st.auditLog[:oldAuditLen]
-			}
+			s.st.auditLog = oldAuditLog
 			writeErr(w, http.StatusServiceUnavailable, "repayment was not saved; no changes were committed")
 			return
 		}
