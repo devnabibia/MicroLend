@@ -708,9 +708,16 @@ func (s *Server) createBorrower(w http.ResponseWriter, r *http.Request) {
 		ID: fmt.Sprintf("B-%d", s.st.bSeq), FullName: in.FullName, NationalID: in.NationalID,
 		Phone: in.Phone, Address: in.Address, MonthlyIncome: in.MonthlyIncome, CreatedAt: time.Now().UTC(),
 	}
+	oldBSeq, oldASeq := s.st.bSeq, s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.st.borrowers[b.ID] = b
 	s.audit(r, "borrower.create", b.ID, b.FullName)
-	s.st.save()
+	if err := s.st.save(); err != nil {
+		delete(s.st.borrowers, b.ID)
+		s.st.bSeq, s.st.aSeq, s.st.auditLog = oldBSeq, oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "borrower was not saved")
+		return
+	}
 	writeJSON(w, 201, b)
 }
 
@@ -831,9 +838,16 @@ func (s *Server) applyLoan(w http.ResponseWriter, r *http.Request) {
 		PenaltyRateDaily: penRate, PenaltyCapPercent: penCap, Purpose: in.Purpose,
 		Status: StatusPending, AppliedAt: time.Now().UTC(), CreatedBy: userFrom(r).Username,
 	}
+	oldLSeq, oldASeq := s.st.lSeq, s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.st.loans[l.ID] = l
 	s.audit(r, "loan.apply", l.ID, fmt.Sprintf("borrower %s, principal %.2f", l.BorrowerID, l.Principal))
-	s.st.save()
+	if err := s.st.save(); err != nil {
+		delete(s.st.loans, l.ID)
+		s.st.lSeq, s.st.aSeq, s.st.auditLog = oldLSeq, oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "loan application was not saved")
+		return
+	}
 	writeJSON(w, 201, l)
 }
 
@@ -878,10 +892,18 @@ func (s *Server) approveLoan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "four-eyes rule: you cannot approve a loan you created")
 		return
 	}
+	oldLoan := cloneLoanForRollback(l)
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	now := time.Now().UTC()
 	l.Status, l.ApprovedAt, l.ApprovedBy = StatusApproved, &now, userFrom(r).Username
 	s.audit(r, "loan.approve", l.ID, "")
-	s.st.save()
+	if err := s.st.save(); err != nil {
+		*l = oldLoan
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "loan approval was not saved")
+		return
+	}
 	writeJSON(w, 200, l)
 }
 
@@ -906,9 +928,17 @@ func (s *Server) rejectLoan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "only pending loans can be rejected (current status: "+string(l.Status)+")")
 		return
 	}
+	oldLoan := cloneLoanForRollback(l)
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	l.Status, l.RejectionReason = StatusRejected, in.Reason
 	s.audit(r, "loan.reject", l.ID, in.Reason)
-	s.st.save()
+	if err := s.st.save(); err != nil {
+		*l = oldLoan
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "loan rejection was not saved")
+		return
+	}
 	writeJSON(w, 200, l)
 }
 
@@ -942,6 +972,9 @@ func (s *Server) disburseLoan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "only approved loans can be disbursed (current status: "+string(l.Status)+")")
 		return
 	}
+	oldLoan := cloneLoanForRollback(l)
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	l.Schedule = buildSchedule(l, start)
 	for i := range l.Schedule {
 		l.Schedule[i].LastAccrual = l.Schedule[i].DueDate
@@ -949,7 +982,12 @@ func (s *Server) disburseLoan(w http.ResponseWriter, r *http.Request) {
 	t := start
 	l.Status, l.DisbursedAt, l.DisbursedBy = StatusActive, &t, userFrom(r).Username
 	s.audit(r, "loan.disburse", l.ID, fmt.Sprintf("%.2f on %s", l.Principal, start.Format("2006-01-02")))
-	s.st.save()
+	if err := s.st.save(); err != nil {
+		*l = oldLoan
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "loan disbursement was not saved")
+		return
+	}
 	writeJSON(w, 200, map[string]any{"loan": l, "schedule": view(l, today()).Schedule})
 }
 
