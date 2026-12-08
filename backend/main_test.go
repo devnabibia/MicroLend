@@ -313,3 +313,32 @@ func TestReminders(t *testing.T) {
 		t.Fatalf("unexpected reminders: %+v", list)
 	}
 }
+
+
+func TestJSONResponseContentType(t *testing.T) {
+	w := httptest.NewRecorder()
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	if got := w.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", got)
+	}
+}
+
+func TestHealthReportsFilePersistence(t *testing.T) {
+	srv := httptest.NewServer(NewServer(NewStore(""), []byte("test-secret-123456")).handler())
+	defer srv.Close()
+	res, err := http.Get(srv.URL + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("health status = %d, want 200", res.StatusCode)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body["status"] != "ok" || body["database"] != "file" {
+		t.Fatalf("unexpected health response: %#v", body)
+	}
+}
