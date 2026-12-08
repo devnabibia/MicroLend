@@ -214,11 +214,10 @@ func (st *Store) snapshotBytesLocked() ([]byte, error) {
 }
 
 // save must be called with the write lock held.
-func (st *Store) save() {
+func (st *Store) save() error {
 	data, err := st.snapshotBytesLocked()
 	if err != nil {
-		log.Printf("persist: %v", err)
-		return
+		return fmt.Errorf("serialize application state: %w", err)
 	}
 	if st.db != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -229,21 +228,22 @@ func (st *Store) save() {
 			ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
 		`, string(data))
 		if err != nil {
-			log.Printf("postgres persist: %v", err)
+			return fmt.Errorf("persist PostgreSQL state: %w", err)
 		}
-		return
+		return nil
 	}
 	if st.path == "" {
-		return
+		return nil
 	}
 	tmp := st.path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		log.Printf("persist: %v", err)
-		return
+		return fmt.Errorf("write state snapshot: %w", err)
 	}
 	if err := os.Rename(tmp, st.path); err != nil {
-		log.Printf("persist: %v", err)
+		_ = os.Remove(tmp)
+		return fmt.Errorf("replace state snapshot: %w", err)
 	}
+	return nil
 }
 
 func (st *Store) load() error {
@@ -1100,8 +1100,12 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, "repayment was not saved; no changes were committed")
 			return
 		}
-	} else {
-		s.st.save()
+	} else if err := s.st.save(); err != nil {
+		*l = oldLoan
+		s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+		s.st.auditLog = oldAuditLog
+		writeErr(w, http.StatusServiceUnavailable, "repayment was not saved; no changes were committed")
+		return
 	}
 	writeJSON(w, 201, map[string]any{"repayment": rep, "loan_status": l.Status})
 }
