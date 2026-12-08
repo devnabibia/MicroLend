@@ -43,6 +43,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"embed"
 	"errors"
 	"fmt"
 	"log"
@@ -57,6 +58,9 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
+
+//go:embed migrations/001_normalized_schema.sql
+var migrationFS embed.FS
 
 // ---------------------------------------------------------------------------
 // Models
@@ -1208,6 +1212,40 @@ func (s *Server) portfolio(w http.ResponseWriter, r *http.Request) {
 
 // ---------------------------------------------------------------------------
 
+
+func applyMigrations(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS schema_migrations (
+			version INTEGER PRIMARY KEY,
+			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		)
+	`); err != nil {
+		return fmt.Errorf("create migration ledger: %w", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil { return err }
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(2026120801)"); err != nil {
+		return fmt.Errorf("lock migrations: %w", err)
+	}
+	var applied bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = 1)").Scan(&applied); err != nil {
+		return err
+	}
+	if !applied {
+		sqlBytes, err := migrationFS.ReadFile("migrations/001_normalized_schema.sql")
+		if err != nil { return fmt.Errorf("read migration 1: %w", err) }
+		if _, err := tx.ExecContext(ctx, string(sqlBytes)); err != nil {
+			return fmt.Errorf("apply migration 1: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations (version) VALUES (1)"); err != nil {
+			return fmt.Errorf("record migration 1: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil { return fmt.Errorf("commit migrations: %w", err) }
+	return nil
+}
+
 func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -1229,17 +1267,11 @@ func main() {
 			cancel()
 			log.Fatalf("connect to PostgreSQL: %v", err)
 		}
-		_, err = db.ExecContext(ctx, `
-			CREATE TABLE IF NOT EXISTS microlend_state (
-				id SMALLINT PRIMARY KEY CHECK (id = 1),
-				payload JSONB NOT NULL,
-				updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-			)
-		`)
-		cancel()
-		if err != nil {
+		if err := applyMigrations(ctx, db); err != nil {
+			cancel()
 			log.Fatalf("initialize PostgreSQL schema: %v", err)
 		}
+		cancel()
 		db.SetMaxOpenConns(1)
 		db.SetMaxIdleConns(1)
 		st.db = db
