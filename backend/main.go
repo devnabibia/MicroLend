@@ -254,6 +254,22 @@ func (st *Store) load() error {
 		defer cancel()
 		err = st.db.QueryRowContext(ctx, "SELECT payload FROM microlend_state WHERE id = 1").Scan(&data)
 		if errors.Is(err, sql.ErrNoRows) {
+			// Never start with an empty in-memory store when normalized records
+			// exist. A missing legacy snapshot must not look like a new installation.
+			var normalizedRows int64
+			countErr := st.db.QueryRowContext(ctx, `SELECT
+				(SELECT COUNT(*) FROM borrowers) +
+				(SELECT COUNT(*) FROM loans) +
+				(SELECT COUNT(*) FROM installments) +
+				(SELECT COUNT(*) FROM repayments) +
+				(SELECT COUNT(*) FROM app_users) +
+				(SELECT COUNT(*) FROM audit_logs)`).Scan(&normalizedRows)
+			if countErr != nil {
+				return fmt.Errorf("check normalized data after missing snapshot: %w", countErr)
+			}
+			if normalizedRows > 0 {
+				return fmt.Errorf("legacy application snapshot is missing but %d normalized database rows exist; refusing to start with empty state to prevent data loss", normalizedRows)
+			}
 			return nil
 		}
 		if err != nil {
