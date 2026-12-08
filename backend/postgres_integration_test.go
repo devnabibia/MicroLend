@@ -31,6 +31,17 @@ func TestPostgresNormalizedPersistence(t *testing.T) {
 	if err := applyMigrations(ctx, db); err != nil {
 		t.Fatalf("apply migrations: %v", err)
 	}
+	// Startup may execute migrations repeatedly; the ledger must keep one row.
+	if err := applyMigrations(ctx, db); err != nil {
+		t.Fatalf("reapply migrations: %v", err)
+	}
+	var migrationCount int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE version = 1").Scan(&migrationCount); err != nil {
+		t.Fatalf("read migration ledger: %v", err)
+	}
+	if migrationCount != 1 {
+		t.Fatalf("migration version 1 recorded %d times, want 1", migrationCount)
+	}
 
 	// The CI database is dedicated to this job; clear only MicroLend tables.
 	if _, err := db.ExecContext(ctx, `TRUNCATE repayment_allocations, repayments, installments, loans, borrowers, app_users, audit_logs, microlend_state CASCADE`); err != nil {
@@ -90,4 +101,13 @@ func TestPostgresNormalizedPersistence(t *testing.T) {
 	if stored == "" {
 		t.Fatal("snapshot was not persisted")
 	}
+
+	// Staff and audit writes must share the same transaction as the snapshot.
+	user := &User{ID: "U-IT-1", Username: "integration-admin", FullName: "Integration Admin", Role: RoleAdmin, Active: true, CreatedAt: now, PasswordHash: "test-hash"}
+	audit := &AuditEntry{ID: 1, Time: now, User: user.Username, Role: RoleAdmin, Action: "integration.test", Target: l.ID, Detail: "atomic persistence"}
+	if err := persistUserAndSnapshotTx(ctx, db, user, audit, []byte(`{"integration_test":true,"staff":true}`)); err != nil {
+		t.Fatalf("persist user, audit and snapshot: %v", err)
+	}
+	assertCount("app_users", 1)
+	assertCount("audit_logs", 1)
 }
