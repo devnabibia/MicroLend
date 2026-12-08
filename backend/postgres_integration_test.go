@@ -118,7 +118,15 @@ func TestPostgresNormalizedPersistence(t *testing.T) {
 	}
 	store := NewStore("")
 	store.db = db
-	if err := store.load(); err == nil {
-		t.Fatal("expected load to refuse startup when normalized rows exist without a snapshot")
+	if err := store.load(); err != nil {
+		t.Fatalf("restore normalized state without legacy snapshot: %v", err)
+	}
+	if len(store.borrowers) != 1 || len(store.loans) != 1 || len(store.users) != 1 || len(store.auditLog) != 1 {
+		t.Fatalf("restored counts borrowers=%d loans=%d users=%d audit=%d; want 1 each",
+			len(store.borrowers), len(store.loans), len(store.users), len(store.auditLog))
+	}
+	restoredLoan := store.loans["L-IT-1"]
+	if restoredLoan == nil || len(restoredLoan.Schedule) != 1 || len(restoredLoan.Repayments) != 0 {
+		t.Fatalf("restored loan children are incorrect: %#v", restoredLoan)
 	}
 }
