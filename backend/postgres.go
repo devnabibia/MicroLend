@@ -108,3 +108,35 @@ func persistBorrowerAndSnapshotTx(ctx context.Context, db *sql.DB, b *Borrower, 
 	if err := tx.Commit(); err != nil { return fmt.Errorf("commit borrower transaction: %w", err) }
 	return nil
 }
+
+
+// persistUserAndSnapshotTx atomically stores an optional user mutation, its audit
+// event, and the current snapshot. A nil user is used for audit-only events.
+func persistUserAndSnapshotTx(ctx context.Context, db *sql.DB, user *User, audit *AuditEntry, payload []byte) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil { return fmt.Errorf("begin user transaction: %w", err) }
+	defer tx.Rollback()
+	if user != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO app_users (id, username, full_name, role, active, password_hash, created_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			ON CONFLICT (id) DO UPDATE SET username=EXCLUDED.username, full_name=EXCLUDED.full_name,
+			role=EXCLUDED.role, active=EXCLUDED.active, password_hash=EXCLUDED.password_hash`,
+			user.ID, user.Username, user.FullName, string(user.Role), user.Active, user.PasswordHash, user.CreatedAt); err != nil {
+			return fmt.Errorf("persist user: %w", err)
+		}
+	}
+	if audit != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_logs (id, occurred_at, username, role, action, target, detail)
+			VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO NOTHING`,
+			audit.ID, audit.Time, audit.User, string(audit.Role), audit.Action, audit.Target, audit.Detail); err != nil {
+			return fmt.Errorf("persist audit event: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO microlend_state (id, payload, updated_at)
+		VALUES (1, $1::jsonb, NOW())
+		ON CONFLICT (id) DO UPDATE SET payload=EXCLUDED.payload, updated_at=NOW()`, string(payload)); err != nil {
+		return fmt.Errorf("persist application snapshot: %w", err)
+	}
+	if err := tx.Commit(); err != nil { return fmt.Errorf("commit user transaction: %w", err) }
+	return nil
+}
