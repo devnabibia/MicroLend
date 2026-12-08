@@ -1030,6 +1030,8 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	oldLoan := cloneLoanForRollback(l)
+	oldRepaymentSeq, oldAuditSeq, oldAuditLen := s.st.rSeq, s.st.aSeq, len(s.st.auditLog)
 	accrue(l, paidAt)
 	refresh(l, paidAt)
 	var totalOwed float64
@@ -1063,6 +1065,21 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 	if complete {
 		now := time.Now().UTC()
 		l.Status, l.CompletedAt = StatusCompleted, &now
+	}
+	if s.st.db != nil {
+		borrower := s.st.borrowers[l.BorrowerID]
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		err := persistLoanTx(ctx, s.st.db, borrower, l)
+		cancel()
+		if err != nil {
+			*l = oldLoan
+			s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+			if oldAuditLen <= len(s.st.auditLog) {
+				s.st.auditLog = s.st.auditLog[:oldAuditLen]
+			}
+			writeErr(w, http.StatusServiceUnavailable, "repayment was not saved; no changes were committed")
+			return
+		}
 	}
 	s.st.save()
 	writeJSON(w, 201, map[string]any{"repayment": rep, "loan_status": l.Status})
