@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"time"
 )
 
 // persistLoanTx writes the borrower, loan, schedule, repayments and allocations
@@ -63,4 +62,3 @@ func cloneLoanForRollback(l *Loan) Loan {
 	return cp
 }
 
-var _ = time.Time{}
