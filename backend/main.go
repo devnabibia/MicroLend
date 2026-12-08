@@ -1305,6 +1305,20 @@ func main() {
 	if err := st.load(); err != nil {
 		log.Fatalf("loading application state: %v", err)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "--backfill-normalized" {
+		if st.db == nil {
+			log.Fatal("--backfill-normalized requires DATABASE_URL; no data was changed")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		err := backfillNormalized(ctx, st.db, st)
+		cancel()
+		if err != nil {
+			log.Fatalf("normalized data backfill failed (safe to rerun): %v", err)
+		}
+		log.Printf("normalized data backfill complete: %d borrowers, %d loans, %d users, %d audit events; legacy snapshot retained",
+			len(st.borrowers), len(st.loans), len(st.users), len(st.auditLog))
+		return
+	}
 	user, pass := os.Getenv("ADMIN_USERNAME"), os.Getenv("ADMIN_PASSWORD")
 	if user == "" {
 		user = "admin"
