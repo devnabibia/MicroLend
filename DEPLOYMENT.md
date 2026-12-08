@@ -54,3 +54,5 @@ docker run --rm \\
 ```
 
 The command exits after printing imported record counts. It requires a snapshot already stored in the `microlend_state` table. It is safe to rerun after a partial failure. Keep a database backup before running it.
+
+Repayment persistence note: when PostgreSQL is enabled, recording a repayment now writes the normalized borrower/loan/schedule/repayment records and the legacy JSONB snapshot in one database transaction. If either write fails, neither is committed and the API returns an error rather than acknowledging an incomplete repayment.
