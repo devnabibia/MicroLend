@@ -288,8 +288,15 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	exp := time.Now().Add(12 * time.Hour)
 	tok := s.sign(claims{Sub: cp.ID, Role: cp.Role, Exp: exp.Unix()})
 	s.st.mu.Lock()
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.audit(r.WithContext(context.WithValue(r.Context(), ctxKey{}, &cp)), "auth.login", cp.ID, "")
-	s.st.save()
+	if err := s.st.save(); err != nil {
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		s.st.mu.Unlock()
+		writeErr(w, http.StatusServiceUnavailable, "login audit event was not saved")
+		return
+	}
 	s.st.mu.Unlock()
 	writeJSON(w, 200, map[string]any{"token": tok, "expires_at": exp, "user": cp})
 }
@@ -316,9 +323,17 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "current password is incorrect")
 		return
 	}
+	oldHash := u.PasswordHash
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	u.PasswordHash = hashPassword(in.New)
 	s.audit(r, "auth.password_change", u.ID, "")
-	s.st.save()
+	if err := s.st.save(); err != nil {
+		u.PasswordHash = oldHash
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "password change was not saved")
+		return
+	}
 	writeJSON(w, 200, map[string]string{"status": "password updated"})
 }
 
@@ -367,9 +382,17 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 		ID: fmt.Sprintf("U-%d", s.st.uSeq), Username: in.Username, FullName: in.FullName,
 		Role: in.Role, Active: true, CreatedAt: time.Now().UTC(), PasswordHash: hashPassword(in.Password),
 	}
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.st.users[u.ID] = u
 	s.audit(r, "user.create", u.ID, string(u.Role))
-	s.st.save()
+	if err := s.st.save(); err != nil {
+		delete(s.st.users, u.ID)
+		s.st.uSeq--
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "staff account was not saved")
+		return
+	}
 	writeJSON(w, 201, u)
 }
 
@@ -393,9 +416,17 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "user not found")
 		return
 	}
+	oldActive := u.Active
+	oldASeq := s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	u.Active = in.Active
 	s.audit(r, "user.set_active", id, strconv.FormatBool(in.Active))
-	s.st.save()
+	if err := s.st.save(); err != nil {
+		u.Active = oldActive
+		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
+		writeErr(w, http.StatusServiceUnavailable, "staff account update was not saved")
+		return
+	}
 	writeJSON(w, 200, u)
 }
 
@@ -432,7 +463,12 @@ func ensureAdmin(st *Store, username, password string) bool {
 	u := &User{ID: fmt.Sprintf("U-%d", st.uSeq), Username: username, FullName: "Administrator",
 		Role: RoleAdmin, Active: true, CreatedAt: time.Now().UTC(), PasswordHash: hashPassword(password)}
 	st.users[u.ID] = u
-	st.save()
+	if err := st.save(); err != nil {
+		delete(st.users, u.ID)
+		st.uSeq--
+		log.Printf("bootstrap admin was not saved: %v", err)
+		return false
+	}
 	return true
 }
 
