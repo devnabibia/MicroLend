@@ -86,3 +86,25 @@ func cloneLoanForRollback(l *Loan) Loan {
 	return cp
 }
 
+
+
+// persistBorrowerAndSnapshotTx commits a borrower row and the current application
+// snapshot together, so borrower creation cannot partially succeed.
+func persistBorrowerAndSnapshotTx(ctx context.Context, db *sql.DB, b *Borrower, payload []byte) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil { return fmt.Errorf("begin borrower transaction: %w", err) }
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO borrowers (id, full_name, national_id, phone, address, monthly_income, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (id) DO UPDATE SET full_name=EXCLUDED.full_name, national_id=EXCLUDED.national_id, phone=EXCLUDED.phone, address=EXCLUDED.address, monthly_income=EXCLUDED.monthly_income`,
+		b.ID, b.FullName, b.NationalID, b.Phone, b.Address, b.MonthlyIncome, b.CreatedAt); err != nil {
+		return fmt.Errorf("persist borrower: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO microlend_state (id, payload, updated_at)
+		VALUES (1, $1::jsonb, NOW())
+		ON CONFLICT (id) DO UPDATE SET payload=EXCLUDED.payload, updated_at=NOW()`, string(payload)); err != nil {
+		return fmt.Errorf("persist application snapshot: %w", err)
+	}
+	if err := tx.Commit(); err != nil { return fmt.Errorf("commit borrower transaction: %w", err) }
+	return nil
+}
