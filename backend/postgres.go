@@ -46,6 +46,16 @@ func persistLoanRowsTx(ctx context.Context, tx *sql.Tx, b *Borrower, l *Loan) er
 		l.ID, l.BorrowerID, l.Principal, l.AnnualInterestRate, l.TermInstallments, l.Frequency, l.InterestMethod, l.PenaltyRateDaily, l.PenaltyCapPercent, l.Purpose, string(l.Status), l.RejectionReason, l.CreatedBy, l.ApprovedBy, l.DisbursedBy, l.WrittenOffAt, l.WriteOffReason, l.WriteOffAmount, l.AppliedAt, l.ApprovedAt, l.DisbursedAt, l.CompletedAt)
 	if err != nil { return fmt.Errorf("persist loan: %w", err) }
 
+	// Replace child collections inside the same transaction. Upserts alone leave
+	// deleted installments or repayment allocations behind after schedule rebuilds
+	// and repayment reversals. Repayment allocations cascade with their repayments.
+	if _, err = tx.ExecContext(ctx, "DELETE FROM repayments WHERE loan_id = $1", l.ID); err != nil {
+		return fmt.Errorf("replace loan repayments: %w", err)
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM installments WHERE loan_id = $1", l.ID); err != nil {
+		return fmt.Errorf("replace loan installments: %w", err)
+	}
+
 	for _, in := range l.Schedule {
 		var lastAccrual any
 		if !in.LastAccrual.IsZero() { lastAccrual = in.LastAccrual }
