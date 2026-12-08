@@ -7,6 +7,22 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: microlend
+          POSTGRES_PASSWORD: microlend_test
+          POSTGRES_DB: microlend_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U microlend -d microlend_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgres://microlend:microlend_test@localhost:5432/microlend_test?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -15,9 +31,9 @@ jobs:
       - name: Resolve Go modules
         working-directory: backend
         run: go mod tidy
-      - name: Test Go API
+      - name: Test Go API and PostgreSQL persistence
         working-directory: backend
-        run: go test ./...
+        run: go test -v ./...
       - name: Build Go API
         working-directory: backend
         run: go build ./...
