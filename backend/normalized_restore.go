@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // loadNormalizedState reconstructs the in-memory domain model from normalized
@@ -91,7 +90,8 @@ func loadNormalizedState(ctx context.Context, st *Store) (bool, error) {
 	rows, err = st.db.QueryContext(ctx, `SELECT id, loan_id, amount, method, reference, paid_at,
 		reversed, reversed_at, reversed_by, reverse_reason FROM repayments ORDER BY id`)
 	if err != nil { return false, fmt.Errorf("load repayments: %w", err) }
-	repaymentByID := make(map[string]*Repayment)
+	type repaymentPosition struct { loanID string; index int }
+	repaymentByID := make(map[string]repaymentPosition)
 	for rows.Next() {
 		var rep Repayment
 		var reversedAt sql.NullTime
@@ -102,7 +102,7 @@ func loadNormalizedState(ctx context.Context, st *Store) (bool, error) {
 		if loans[rep.LoanID] == nil { rows.Close(); return false, fmt.Errorf("repayment %s references missing loan %s", rep.ID, rep.LoanID) }
 		if reversedAt.Valid { rep.ReversedAt = &reversedAt.Time }
 		loans[rep.LoanID].Repayments = append(loans[rep.LoanID].Repayments, rep)
-		repaymentByID[rep.ID] = &loans[rep.LoanID].Repayments[len(loans[rep.LoanID].Repayments)-1]
+		repaymentByID[rep.ID] = repaymentPosition{loanID: rep.LoanID, index: len(loans[rep.LoanID].Repayments)-1}
 		st.rSeq = max(st.rSeq, sequenceFromID(rep.ID))
 	}
 	if err := rows.Err(); err != nil { rows.Close(); return false, fmt.Errorf("iterate repayments: %w", err) }
@@ -117,8 +117,9 @@ func loadNormalizedState(ctx context.Context, st *Store) (bool, error) {
 		if err := rows.Scan(&repaymentID, &a.Installment, &a.Penalty, &a.Interest, &a.Principal); err != nil {
 			rows.Close(); return false, fmt.Errorf("scan repayment allocation: %w", err)
 		}
-		rep := repaymentByID[repaymentID]
-		if rep == nil { rows.Close(); return false, fmt.Errorf("allocation references missing repayment %s", repaymentID) }
+		pos, ok := repaymentByID[repaymentID]
+		if !ok { rows.Close(); return false, fmt.Errorf("allocation references missing repayment %s", repaymentID) }
+		rep := &loans[pos.loanID].Repayments[pos.index]
 		rep.Allocations = append(rep.Allocations, a)
 	}
 	if err := rows.Err(); err != nil { rows.Close(); return false, fmt.Errorf("iterate repayment allocations: %w", err) }
@@ -165,5 +166,3 @@ func sequenceFromID(id string) int {
 	return n
 }
 
-// Keep date values in UTC when rebuilding schedules from PostgreSQL DATE fields.
-var _ = time.UTC
