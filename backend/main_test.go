@@ -342,3 +342,25 @@ func TestHealthReportsFilePersistence(t *testing.T) {
 		t.Fatalf("unexpected health response: %#v", body)
 	}
 }
+
+
+func TestCloneLoanForRollbackIsIndependent(t *testing.T) {
+	completed := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	loan := &Loan{
+		ID: "L-1", Status: StatusActive, CompletedAt: &completed,
+		Schedule: []Installment{{Number: 1, Principal: 100, LastAccrual: completed}},
+		Repayments: []Repayment{{ID: "R-1", Allocations: []Allocation{{Installment: 1, Principal: 100}}}},
+	}
+	before := cloneLoanForRollback(loan)
+	loan.Schedule[0].Principal = 0
+	loan.Repayments[0].Allocations[0].Principal = 0
+	loan.Repayments = append(loan.Repayments, Repayment{ID: "R-2"})
+	loan.Status = StatusCompleted
+	*loan.CompletedAt = completed.AddDate(0, 1, 0)
+
+	*loan = before
+	if loan.Schedule[0].Principal != 100 || loan.Repayments[0].Allocations[0].Principal != 100 ||
+		len(loan.Repayments) != 1 || loan.Status != StatusActive || !loan.CompletedAt.Equal(completed) {
+		t.Fatalf("rollback clone was mutated: %+v", loan)
+	}
+}
