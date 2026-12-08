@@ -40,6 +40,7 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +53,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // ---------------------------------------------------------------------------
@@ -156,6 +159,7 @@ type Store struct {
 	lSeq      int
 	rSeq      int
 	path      string
+	db        *sql.DB
 	users     map[string]*User
 	uSeq      int
 	auditLog  []AuditEntry
@@ -190,9 +194,6 @@ type snapshot struct {
 
 // save must be called with the write lock held.
 func (st *Store) save() {
-	if st.path == "" {
-		return
-	}
 	snap := snapshot{BSeq: st.bSeq, LSeq: st.lSeq, RSeq: st.rSeq, USeq: st.uSeq, ASeq: st.aSeq, Audit: st.auditLog}
 	for _, u := range st.users {
 		snap.Users = append(snap.Users, userRecord{User: *u, PasswordHash: u.PasswordHash})
@@ -203,9 +204,25 @@ func (st *Store) save() {
 	for _, l := range st.loans {
 		snap.Loans = append(snap.Loans, loanRecord{Loan: *l, Schedule: l.Schedule, Repayments: l.Repayments})
 	}
-	data, err := json.MarshalIndent(snap, "", "  ")
+	data, err := json.Marshal(snap)
 	if err != nil {
 		log.Printf("persist: %v", err)
+		return
+	}
+	if st.db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := st.db.ExecContext(ctx, `
+			INSERT INTO microlend_state (id, payload, updated_at)
+			VALUES (1, $1::jsonb, NOW())
+			ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
+		`, string(data))
+		if err != nil {
+			log.Printf("postgres persist: %v", err)
+		}
+		return
+	}
+	if st.path == "" {
 		return
 	}
 	tmp := st.path + ".tmp"
@@ -219,15 +236,29 @@ func (st *Store) save() {
 }
 
 func (st *Store) load() error {
-	if st.path == "" {
-		return nil
-	}
-	data, err := os.ReadFile(st.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
+	var data []byte
+	var err error
+	if st.db != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		err = st.db.QueryRowContext(ctx, "SELECT payload FROM microlend_state WHERE id = 1").Scan(&data)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read PostgreSQL state: %w", err)
+		}
+	} else {
+		if st.path == "" {
+			return nil
+		}
+		data, err = os.ReadFile(st.path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
 	}
 	var snap snapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
@@ -1176,8 +1207,37 @@ func main() {
 		dataFile = "data.json"
 	}
 	st := NewStore(dataFile)
+	if databaseURL := strings.TrimSpace(os.Getenv("DATABASE_URL")); databaseURL != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		db, err := sql.Open("pgx", databaseURL)
+		if err != nil {
+			cancel()
+			log.Fatalf("configure PostgreSQL: %v", err)
+		}
+		if err := db.PingContext(ctx); err != nil {
+			cancel()
+			log.Fatalf("connect to PostgreSQL: %v", err)
+		}
+		_, err = db.ExecContext(ctx, `
+			CREATE TABLE IF NOT EXISTS microlend_state (
+				id SMALLINT PRIMARY KEY CHECK (id = 1),
+				payload JSONB NOT NULL,
+				updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+			)
+		`)
+		cancel()
+		if err != nil {
+			log.Fatalf("initialize PostgreSQL schema: %v", err)
+		}
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+		st.db = db
+		log.Printf("PostgreSQL persistence enabled")
+	} else {
+		log.Printf("WARNING: DATABASE_URL is not set; using local JSON persistence")
+	}
 	if err := st.load(); err != nil {
-		log.Fatalf("loading %s: %v", dataFile, err)
+		log.Fatalf("loading application state: %v", err)
 	}
 	user, pass := os.Getenv("ADMIN_USERNAME"), os.Getenv("ADMIN_PASSWORD")
 	if user == "" {
