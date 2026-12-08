@@ -346,6 +346,7 @@ func TestHealthReportsFilePersistence(t *testing.T) {
 
 func TestCloneLoanForRollbackIsIndependent(t *testing.T) {
 	completed := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	expectedCompleted := completed
 	loan := &Loan{
 		ID: "L-1", Status: StatusActive, CompletedAt: &completed,
 		Schedule: []Installment{{Number: 1, Principal: 100, LastAccrual: completed}},
@@ -360,7 +361,7 @@ func TestCloneLoanForRollbackIsIndependent(t *testing.T) {
 
 	*loan = before
 	if loan.Schedule[0].Principal != 100 || loan.Repayments[0].Allocations[0].Principal != 100 ||
-		len(loan.Repayments) != 1 || loan.Status != StatusActive || !loan.CompletedAt.Equal(completed) {
+		len(loan.Repayments) != 1 || loan.Status != StatusActive || !loan.CompletedAt.Equal(expectedCompleted) {
 		t.Fatalf("rollback clone was mutated: %+v", loan)
 	}
 }
