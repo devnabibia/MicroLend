@@ -257,6 +257,19 @@ func (st *Store) findUser(username string) *User {
 	return nil
 }
 
+// saveUserMutationLocked persists staff state, the newest audit event, and the
+// legacy snapshot in one PostgreSQL transaction. Caller holds the store lock.
+func (s *Server) saveUserMutationLocked(user *User) error {
+	if s.st.db == nil { return s.st.save() }
+	payload, err := s.st.snapshotBytesLocked()
+	if err != nil { return fmt.Errorf("serialize application state: %w", err) }
+	var audit *AuditEntry
+	if n := len(s.st.auditLog); n > 0 { audit = &s.st.auditLog[n-1] }
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	return persistUserAndSnapshotTx(ctx, s.st.db, user, audit, payload)
+}
+
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var in struct{ Username, Password string }
 	if err := decode(r, &in); err != nil {
@@ -291,7 +304,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	oldASeq := s.st.aSeq
 	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.audit(r.WithContext(context.WithValue(r.Context(), ctxKey{}, &cp)), "auth.login", cp.ID, "")
-	if err := s.st.save(); err != nil {
+	if err := s.saveUserMutationLocked(nil); err != nil {
 		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
 		s.st.mu.Unlock()
 		writeErr(w, http.StatusServiceUnavailable, "login audit event was not saved")
@@ -328,7 +341,7 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	u.PasswordHash = hashPassword(in.New)
 	s.audit(r, "auth.password_change", u.ID, "")
-	if err := s.st.save(); err != nil {
+	if err := s.saveUserMutationLocked(u); err != nil {
 		u.PasswordHash = oldHash
 		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
 		writeErr(w, http.StatusServiceUnavailable, "password change was not saved")
@@ -386,7 +399,7 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.st.users[u.ID] = u
 	s.audit(r, "user.create", u.ID, string(u.Role))
-	if err := s.st.save(); err != nil {
+	if err := s.saveUserMutationLocked(u); err != nil {
 		delete(s.st.users, u.ID)
 		s.st.uSeq--
 		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
@@ -421,7 +434,7 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	u.Active = in.Active
 	s.audit(r, "user.set_active", id, strconv.FormatBool(in.Active))
-	if err := s.st.save(); err != nil {
+	if err := s.saveUserMutationLocked(u); err != nil {
 		u.Active = oldActive
 		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
 		writeErr(w, http.StatusServiceUnavailable, "staff account update was not saved")
