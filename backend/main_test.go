@@ -448,3 +448,60 @@ func TestAuthMutationsRollbackOnPersistenceFailure(t *testing.T) {
 		t.Fatal("failed login audit event remained in memory")
 	}
 }
+
+
+func TestReversalAndWriteOffRollbackOnPersistenceFailure(t *testing.T) {
+	st := NewStore("")
+	ensureAdmin(st, "admin", "adminpass1")
+	srv := httptest.NewServer(NewServer(st, []byte("test-secret-123456")).handler())
+	defer srv.Close()
+	c := client{t: t, srv: srv}
+	admin := c.login("admin", "adminpass1")
+	if code, out := c.do("POST", "/api/users", admin, map[string]string{
+		"username": "officer", "role": "officer", "password": "password123",
+	}); code != 201 {
+		t.Fatalf("create officer: %d %v", code, out)
+	}
+	if code, out := c.do("POST", "/api/users", admin, map[string]string{
+		"username": "manager", "role": "manager", "password": "password123",
+	}); code != 201 {
+		t.Fatalf("create manager: %d %v", code, out)
+	}
+	officer, manager := c.login("officer", "password123"), c.login("manager", "password123")
+	_, b := c.do("POST", "/api/borrowers", officer, map[string]any{"full_name": "Jane", "national_id": "9", "phone": "0700"})
+	_, loan := c.do("POST", "/api/loans", officer, map[string]any{
+		"borrower_id": b["id"], "principal": 10000, "annual_interest_rate": 12,
+		"term_installments": 4, "frequency": "monthly", "interest_method": "flat",
+	})
+	lid := loan["id"].(string)
+	if code, _ := c.do("POST", "/api/loans/"+lid+"/approve", manager, nil); code != 200 {
+		t.Fatalf("approve: %d", code)
+	}
+	if code, _ := c.do("POST", "/api/loans/"+lid+"/disburse", manager, map[string]string{"date": "2026-01-01"}); code != 200 {
+		t.Fatalf("disburse: %d", code)
+	}
+	if code, _ := c.do("POST", "/api/loans/"+lid+"/repayments", officer, map[string]any{"amount": 1000, "paid_at": "2026-02-01"}); code != 201 {
+		t.Fatalf("repayment: %d", code)
+	}
+
+	st.mu.Lock()
+	st.path = filepath.Join(t.TempDir(), "missing", "state.json")
+	st.mu.Unlock()
+	if code, _ := c.do("POST", "/api/loans/"+lid+"/repayments/R-1/reverse", manager, map[string]string{"reason": "bounced"}); code != http.StatusServiceUnavailable {
+		t.Fatalf("reverse persistence failure want 503 got %d", code)
+	}
+	st.mu.RLock()
+	current := cloneLoanForRollback(st.loans[lid])
+	st.mu.RUnlock()
+	if len(current.Repayments) != 1 || current.Repayments[0].Reversed || current.Status != StatusActive {
+		t.Fatalf("failed reversal changed loan state: %+v", current)
+	}
+	if code, _ := c.do("POST", "/api/loans/"+lid+"/writeoff", manager, map[string]string{"reason": "unrecoverable"}); code != http.StatusServiceUnavailable {
+		t.Fatalf("write-off persistence failure want 503 got %d", code)
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	if st.loans[lid].Status != StatusActive {
+		t.Fatalf("failed write-off changed status to %s", st.loans[lid].Status)
+	}
+}
