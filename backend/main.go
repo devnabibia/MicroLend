@@ -197,8 +197,9 @@ type snapshot struct {
 	ASeq      int          `json:"a_seq"`
 }
 
-// save must be called with the write lock held.
-func (st *Store) save() {
+// snapshotBytesLocked serializes the complete in-memory state. The caller must
+// hold at least the read lock for the duration of this call.
+func (st *Store) snapshotBytesLocked() ([]byte, error) {
 	snap := snapshot{BSeq: st.bSeq, LSeq: st.lSeq, RSeq: st.rSeq, USeq: st.uSeq, ASeq: st.aSeq, Audit: st.auditLog}
 	for _, u := range st.users {
 		snap.Users = append(snap.Users, userRecord{User: *u, PasswordHash: u.PasswordHash})
@@ -209,7 +210,12 @@ func (st *Store) save() {
 	for _, l := range st.loans {
 		snap.Loans = append(snap.Loans, loanRecord{Loan: *l, Schedule: l.Schedule, Repayments: l.Repayments})
 	}
-	data, err := json.Marshal(snap)
+	return json.Marshal(snap)
+}
+
+// save must be called with the write lock held.
+func (st *Store) save() {
+	data, err := st.snapshotBytesLocked()
 	if err != nil {
 		log.Printf("persist: %v", err)
 		return
@@ -1076,8 +1082,16 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusInternalServerError, "loan borrower record is missing")
 			return
 		}
+		payload, err := s.st.snapshotBytesLocked()
+		if err != nil {
+			*l = oldLoan
+			s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+			s.st.auditLog = oldAuditLog
+			writeErr(w, http.StatusInternalServerError, "repayment could not be serialized")
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
-		err := persistLoanTx(ctx, s.st.db, borrower, l)
+		err = persistLoanAndSnapshotTx(ctx, s.st.db, borrower, l, payload)
 		cancel()
 		if err != nil {
 			*l = oldLoan
@@ -1086,8 +1100,9 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusServiceUnavailable, "repayment was not saved; no changes were committed")
 			return
 		}
+	} else {
+		s.st.save()
 	}
-	s.st.save()
 	writeJSON(w, 201, map[string]any{"repayment": rep, "loan_status": l.Status})
 }
 
