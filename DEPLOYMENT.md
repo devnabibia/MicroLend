@@ -10,7 +10,7 @@
 6. Deploy. Render generates `JWT_SECRET`. The Go API creates the `microlend_state` table automatically on startup.
 7. Open the service URL. The React application and Go API are served by the same service.
 
-When `DATABASE_URL` is configured, PostgreSQL is used for persistent application state. If it is absent, the app falls back to `DATA_FILE` JSON-file storage. Do not configure both expecting automatic data migration: existing JSON data is not imported into PostgreSQL automatically.
+When `DATABASE_URL` is configured, PostgreSQL is used for the legacy snapshot state. If it is absent, the app falls back to `DATA_FILE` JSON-file storage. Existing JSON files are not imported automatically.
 
 ## Local production-style run
 
@@ -27,9 +27,9 @@ For local development without PostgreSQL, leave `DATABASE_URL` unset and the app
 
 ## Data and operational limitations
 
-- PostgreSQL currently stores the application's complete state as one JSONB snapshot row. This is a first persistence migration that keeps the existing Go loan logic intact; it is **not yet a normalized relational schema**.
+- Normal application reads and writes still use the legacy JSONB snapshot. The normalized tables are being populated incrementally and are not yet the authoritative source of truth.
 - Run only one application instance with this snapshot storage. Multiple instances can overwrite one another's state. A normalized, transaction-oriented schema is required before horizontal scaling or high-volume production use.
-- Existing JSON data is not automatically migrated. Back up the JSON file and plan an explicit import before switching an existing installation to PostgreSQL.
+- Existing JSON files are not automatically imported into PostgreSQL. The explicit normalized backfill command only copies a snapshot that is already loaded from PostgreSQL; it does not import an external JSON file.
 - Back up the database regularly and test restoring backups.
 - Money is currently represented as `float64`; migrate to integer minor currency units before processing material customer funds.
 - Change the initial administrator password immediately after first login.
@@ -41,4 +41,16 @@ For local development without PostgreSQL, leave `DATABASE_URL` unset and the app
 
 At startup, the API applies the embedded migration at `backend/migrations/001_normalized_schema.sql`. The migration is recorded in `schema_migrations` and guarded by a PostgreSQL advisory transaction lock. It creates relational tables for borrowers, loans, installments, repayments, repayment allocations, staff accounts and audit logs, with foreign keys, uniqueness rules, checks and indexes. Monetary columns use `NUMERIC(18,2)`.
 
-**Transition warning:** the API still reads and writes its existing `microlend_state` JSONB snapshot. The normalized tables are schema groundwork only; this migration does not backfill existing snapshot data or switch application reads/writes to relational tables. Do not treat normalized persistence as complete yet. The next stage is a tested import/backfill and transactional repository cutover.
+**Transition warning:** the API still reads and writes its existing `microlend_state` JSONB snapshot. After a snapshot is already present in PostgreSQL, run the one-off backfill command below to copy its borrowers, loans, schedules, repayments, allocations, staff accounts and audit events into normalized tables. The command is idempotent and leaves the original snapshot untouched. It does not yet switch normal application reads/writes to normalized tables.
+
+### Backfill an existing PostgreSQL snapshot
+
+Run this as a one-off task using the same image and `DATABASE_URL` as the service:
+
+```bash
+docker run --rm \\
+  -e DATABASE_URL='postgres://USER:PASSWORD@HOST:5432/DATABASE?sslmode=require' \\
+  microlend --backfill-normalized
+```
+
+The command exits after printing imported record counts. It requires a snapshot already stored in the `microlend_state` table. It is safe to rerun after a partial failure. Keep a database backup before running it.
