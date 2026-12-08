@@ -10,9 +10,34 @@ import (
 // in one PostgreSQL transaction. It is intentionally scoped to a single loan.
 func persistLoanTx(ctx context.Context, db *sql.DB, b *Borrower, l *Loan) error {
 	tx, err := db.BeginTx(ctx, nil)
+	if err != nil { return fmt.Errorf("begin loan transaction: %w", err) }
+	defer tx.Rollback()
+	if err := persistLoanRowsTx(ctx, tx, b, l); err != nil { return err }
+	if err := tx.Commit(); err != nil { return fmt.Errorf("commit loan transaction: %w", err) }
+	return nil
+}
+
+// persistLoanAndSnapshotTx commits normalized repayment records and the legacy
+// snapshot together. This prevents a successful API response from leaving the
+// snapshot (the current read source) behind the normalized repayment tables.
+func persistLoanAndSnapshotTx(ctx context.Context, db *sql.DB, b *Borrower, l *Loan, payload []byte) error {
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil { return fmt.Errorf("begin repayment transaction: %w", err) }
 	defer tx.Rollback()
+	if err := persistLoanRowsTx(ctx, tx, b, l); err != nil { return err }
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO microlend_state (id, payload, updated_at)
+		VALUES (1, $1::jsonb, NOW())
+		ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()
+	`, string(payload)); err != nil {
+		return fmt.Errorf("persist application snapshot: %w", err)
+	}
+	if err := tx.Commit(); err != nil { return fmt.Errorf("commit repayment transaction: %w", err) }
+	return nil
+}
 
+func persistLoanRowsTx(ctx context.Context, tx *sql.Tx, b *Borrower, l *Loan) error {
+	var err error
 	_, err = tx.ExecContext(ctx, "INSERT INTO borrowers (id, full_name, national_id, phone, address, monthly_income, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (id) DO UPDATE SET full_name=EXCLUDED.full_name, national_id=EXCLUDED.national_id, phone=EXCLUDED.phone, address=EXCLUDED.address, monthly_income=EXCLUDED.monthly_income",
 		b.ID, b.FullName, b.NationalID, b.Phone, b.Address, b.MonthlyIncome, b.CreatedAt)
 	if err != nil { return fmt.Errorf("persist borrower: %w", err) }
@@ -39,7 +64,6 @@ func persistLoanTx(ctx context.Context, db *sql.DB, b *Borrower, l *Loan) error 
 			if err != nil { return fmt.Errorf("persist allocation for repayment %s: %w", rep.ID, err) }
 		}
 	}
-	if err := tx.Commit(); err != nil { return fmt.Errorf("commit repayment transaction: %w", err) }
 	return nil
 }
 
