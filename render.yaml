@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: microlend
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: STATIC_DIR
+        value: /app/frontend/dist
+      - key: DATA_FILE
+        value: /data/data.json
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+    disk:
+      name: microlend-data
+      mountPath: /data
+      sizeGB: 1
