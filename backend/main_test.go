@@ -365,3 +365,27 @@ func TestCloneLoanForRollbackIsIndependent(t *testing.T) {
 		t.Fatalf("rollback clone was mutated: %+v", loan)
 	}
 }
+
+func TestSnapshotBytesLockedIncludesLatestMutation(t *testing.T) {
+	st := NewStore("")
+	st.bSeq, st.lSeq, st.rSeq, st.uSeq, st.aSeq = 1, 1, 2, 1, 3
+	st.borrowers["B-1"] = &Borrower{ID: "B-1", FullName: "Jane"}
+	st.loans["L-1"] = &Loan{
+		ID: "L-1", BorrowerID: "B-1", Status: StatusActive,
+		Repayments: []Repayment{{ID: "R-2", LoanID: "L-1", Amount: 1250}},
+	}
+	st.auditLog = []AuditEntry{{ID: 3, Action: "repayment.record", Target: "L-1"}}
+
+	payload, err := st.snapshotBytesLocked()
+	if err != nil {
+		t.Fatalf("snapshotBytesLocked: %v", err)
+	}
+	var got snapshot
+	if err := json.Unmarshal(payload, &got); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	if got.RSeq != 2 || len(got.Loans) != 1 || len(got.Loans[0].Repayments) != 1 ||
+		got.Loans[0].Repayments[0].ID != "R-2" || len(got.Audit) != 1 {
+		t.Fatalf("snapshot omitted latest repayment state: %+v", got)
+	}
+}
