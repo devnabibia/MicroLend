@@ -1184,7 +1184,11 @@ func main() {
 		user = "admin"
 	}
 	if pass == "" {
+		if strings.EqualFold(os.Getenv("APP_ENV"), "production") {
+			log.Fatal("ADMIN_PASSWORD must be set when APP_ENV=production")
+		}
 		pass = "admin12345"
+		log.Printf("WARNING: using the development admin password; set ADMIN_PASSWORD before exposing this service")
 	}
 	if ensureAdmin(st, user, pass) {
 		log.Printf("created initial admin account %q - change this password immediately (set ADMIN_PASSWORD to choose one)", user)
