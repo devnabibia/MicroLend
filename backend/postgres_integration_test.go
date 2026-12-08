@@ -110,4 +110,15 @@ func TestPostgresNormalizedPersistence(t *testing.T) {
 	}
 	assertCount("app_users", 1)
 	assertCount("audit_logs", 1)
+
+	// Missing legacy snapshot plus normalized rows must fail closed, not boot
+	// an empty store that could overwrite or hide the recoverable database data.
+	if _, err := db.ExecContext(ctx, "DELETE FROM microlend_state WHERE id = 1"); err != nil {
+		t.Fatalf("remove snapshot for safety test: %v", err)
+	}
+	store := NewStore("")
+	store.db = db
+	if err := store.load(); err == nil {
+		t.Fatal("expected load to refuse startup when normalized rows exist without a snapshot")
+	}
 }
