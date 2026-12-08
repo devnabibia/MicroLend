@@ -476,10 +476,22 @@ func ensureAdmin(st *Store, username, password string) bool {
 	u := &User{ID: fmt.Sprintf("U-%d", st.uSeq), Username: username, FullName: "Administrator",
 		Role: RoleAdmin, Active: true, CreatedAt: time.Now().UTC(), PasswordHash: hashPassword(password)}
 	st.users[u.ID] = u
-	if err := st.save(); err != nil {
+	var saveErr error
+	if st.db != nil {
+		var payload []byte
+		payload, saveErr = st.snapshotBytesLocked()
+		if saveErr == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			saveErr = persistUserAndSnapshotTx(ctx, st.db, u, nil, payload)
+			cancel()
+		}
+	} else {
+		saveErr = st.save()
+	}
+	if saveErr != nil {
 		delete(st.users, u.ID)
 		st.uSeq--
-		log.Printf("bootstrap admin was not saved: %v", err)
+		log.Printf("bootstrap admin was not saved: %v", saveErr)
 		return false
 	}
 	return true
