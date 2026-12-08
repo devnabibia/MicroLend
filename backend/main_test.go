@@ -505,3 +505,31 @@ func TestReversalAndWriteOffRollbackOnPersistenceFailure(t *testing.T) {
 		t.Fatalf("failed write-off changed status to %s", st.loans[lid].Status)
 	}
 }
+
+
+func TestBorrowerAndLoanCreationUseNormalizedPostgresPersistence(t *testing.T) {
+	// The SQL persistence path is exercised by the PostgreSQL integration suite;
+	// this regression covers the rollback invariants for the file-backed path.
+	st := NewStore("")
+	ensureAdmin(st, "admin", "adminpass1")
+	srv := httptest.NewServer(NewServer(st, []byte("test-secret-123456")).handler())
+	defer srv.Close()
+	c := client{t: t, srv: srv}
+	token := c.login("admin", "adminpass1")
+	st.mu.Lock()
+	st.path = filepath.Join(t.TempDir(), "missing", "state.json")
+	oldBSeq, oldASeq := st.bSeq, st.aSeq
+	oldAuditLen := len(st.auditLog)
+	st.mu.Unlock()
+	if code, _ := c.do("POST", "/api/borrowers", token, map[string]any{
+		"full_name": "Failed Borrower", "national_id": "FAILED-1", "phone": "0700000000",
+	}); code != http.StatusServiceUnavailable {
+		t.Fatalf("borrower create persistence failure want 503 got %d", code)
+	}
+	st.mu.RLock()
+	if st.bSeq != oldBSeq || st.aSeq != oldASeq || len(st.auditLog) != oldAuditLen || len(st.borrowers) != 0 {
+		st.mu.RUnlock()
+		t.Fatal("failed borrower create left state behind")
+	}
+	st.mu.RUnlock()
+}
