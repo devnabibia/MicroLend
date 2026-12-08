@@ -389,3 +389,62 @@ func TestSnapshotBytesLockedIncludesLatestMutation(t *testing.T) {
 		t.Fatalf("snapshot omitted latest repayment state: %+v", got)
 	}
 }
+
+
+func TestAuthMutationsRollbackOnPersistenceFailure(t *testing.T) {
+	st := NewStore("")
+	ensureAdmin(st, "admin", "adminpass1")
+	srv := httptest.NewServer(NewServer(st, []byte("test-secret-123456")).handler())
+	defer srv.Close()
+	c := client{t: t, srv: srv}
+	admin := c.login("admin", "adminpass1")
+	if code, out := c.do("POST", "/api/users", admin, map[string]string{
+		"username": "officer", "full_name": "Loan Officer", "role": "officer", "password": "password123",
+	}); code != 201 {
+		t.Fatalf("create baseline user: %d %v", code, out)
+	}
+
+	st.mu.Lock()
+	oldAuditLen := len(st.auditLog)
+	oldASeq := st.aSeq
+	st.path = filepath.Join(t.TempDir(), "missing", "state.json")
+	st.mu.Unlock()
+
+	if code, _ := c.do("POST", "/api/users", admin, map[string]string{
+		"username": "faileduser", "role": "officer", "password": "password123",
+	}); code != http.StatusServiceUnavailable {
+		t.Fatalf("failed user create want 503 got %d", code)
+	}
+	st.mu.RLock()
+	if st.findUser("faileduser") != nil || len(st.auditLog) != oldAuditLen || st.aSeq != oldASeq {
+		st.mu.RUnlock()
+		t.Fatal("failed user creation left user or audit mutation in memory")
+	}
+	officer := st.findUser("officer")
+	officerID := officer.ID
+	oldHash := officer.PasswordHash
+	st.mu.RUnlock()
+
+	if code, _ := c.do("PATCH", "/api/users/"+officerID+"/active", admin, map[string]bool{"active": false}); code != http.StatusServiceUnavailable {
+		t.Fatalf("failed active update want 503 got %d", code)
+	}
+	if code, _ := c.do("POST", "/api/auth/change-password", admin, map[string]string{"current": "adminpass1", "new": "newpassword123"}); code != http.StatusServiceUnavailable {
+		t.Fatalf("failed password change want 503 got %d", code)
+	}
+	st.mu.RLock()
+	if !st.users[officerID].Active || st.users[officerID].PasswordHash != oldHash ||
+		len(st.auditLog) != oldAuditLen || st.aSeq != oldASeq {
+		st.mu.RUnlock()
+		t.Fatal("failed auth mutation was not rolled back")
+	}
+	st.mu.RUnlock()
+
+	if code, _ := c.do("POST", "/api/auth/login", "", map[string]string{"username": "admin", "password": "adminpass1"}); code != http.StatusServiceUnavailable {
+		t.Fatalf("login with failed audit persistence want 503 got %d", code)
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	if len(st.auditLog) != oldAuditLen || st.aSeq != oldASeq {
+		t.Fatal("failed login audit event remained in memory")
+	}
+}
