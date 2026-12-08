@@ -703,16 +703,28 @@ func (s *Server) createBorrower(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	oldBSeq, oldASeq := s.st.bSeq, s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.st.bSeq++
 	b := &Borrower{
 		ID: fmt.Sprintf("B-%d", s.st.bSeq), FullName: in.FullName, NationalID: in.NationalID,
 		Phone: in.Phone, Address: in.Address, MonthlyIncome: in.MonthlyIncome, CreatedAt: time.Now().UTC(),
 	}
-	oldBSeq, oldASeq := s.st.bSeq, s.st.aSeq
-	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.st.borrowers[b.ID] = b
 	s.audit(r, "borrower.create", b.ID, b.FullName)
-	if err := s.st.save(); err != nil {
+	var saveErr error
+	if s.st.db != nil {
+		var payload []byte
+		payload, saveErr = s.st.snapshotBytesLocked()
+		if saveErr == nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			saveErr = persistBorrowerAndSnapshotTx(ctx, s.st.db, b, payload)
+			cancel()
+		}
+	} else {
+		saveErr = s.st.save()
+	}
+	if saveErr != nil {
 		delete(s.st.borrowers, b.ID)
 		s.st.bSeq, s.st.aSeq, s.st.auditLog = oldBSeq, oldASeq, oldAudit
 		writeErr(w, http.StatusServiceUnavailable, "borrower was not saved")
@@ -830,6 +842,8 @@ func (s *Server) applyLoan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	oldLSeq, oldASeq := s.st.lSeq, s.st.aSeq
+	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.st.lSeq++
 	l := &Loan{
 		ID: fmt.Sprintf("L-%d", s.st.lSeq), BorrowerID: in.BorrowerID, Principal: round2(in.Principal),
@@ -838,11 +852,21 @@ func (s *Server) applyLoan(w http.ResponseWriter, r *http.Request) {
 		PenaltyRateDaily: penRate, PenaltyCapPercent: penCap, Purpose: in.Purpose,
 		Status: StatusPending, AppliedAt: time.Now().UTC(), CreatedBy: userFrom(r).Username,
 	}
-	oldLSeq, oldASeq := s.st.lSeq, s.st.aSeq
-	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	s.st.loans[l.ID] = l
 	s.audit(r, "loan.apply", l.ID, fmt.Sprintf("borrower %s, principal %.2f", l.BorrowerID, l.Principal))
-	if err := s.st.save(); err != nil {
+	var saveErr error
+	if s.st.db != nil {
+		var payload []byte
+		payload, saveErr = s.st.snapshotBytesLocked()
+		if saveErr == nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+			saveErr = persistLoanAndSnapshotTx(ctx, s.st.db, s.st.borrowers[l.BorrowerID], l, payload)
+			cancel()
+		}
+	} else {
+		saveErr = s.st.save()
+	}
+	if saveErr != nil {
 		delete(s.st.loans, l.ID)
 		s.st.lSeq, s.st.aSeq, s.st.auditLog = oldLSeq, oldASeq, oldAudit
 		writeErr(w, http.StatusServiceUnavailable, "loan application was not saved")
@@ -898,7 +922,7 @@ func (s *Server) approveLoan(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	l.Status, l.ApprovedAt, l.ApprovedBy = StatusApproved, &now, userFrom(r).Username
 	s.audit(r, "loan.approve", l.ID, "")
-	if err := s.st.save(); err != nil {
+	if err := s.saveLoanMutationLocked(l); err != nil {
 		*l = oldLoan
 		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
 		writeErr(w, http.StatusServiceUnavailable, "loan approval was not saved")
@@ -933,7 +957,7 @@ func (s *Server) rejectLoan(w http.ResponseWriter, r *http.Request) {
 	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	l.Status, l.RejectionReason = StatusRejected, in.Reason
 	s.audit(r, "loan.reject", l.ID, in.Reason)
-	if err := s.st.save(); err != nil {
+	if err := s.saveLoanMutationLocked(l); err != nil {
 		*l = oldLoan
 		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
 		writeErr(w, http.StatusServiceUnavailable, "loan rejection was not saved")
@@ -982,7 +1006,7 @@ func (s *Server) disburseLoan(w http.ResponseWriter, r *http.Request) {
 	t := start
 	l.Status, l.DisbursedAt, l.DisbursedBy = StatusActive, &t, userFrom(r).Username
 	s.audit(r, "loan.disburse", l.ID, fmt.Sprintf("%.2f on %s", l.Principal, start.Format("2006-01-02")))
-	if err := s.st.save(); err != nil {
+	if err := s.saveLoanMutationLocked(l); err != nil {
 		*l = oldLoan
 		s.st.aSeq, s.st.auditLog = oldASeq, oldAudit
 		writeErr(w, http.StatusServiceUnavailable, "loan disbursement was not saved")
