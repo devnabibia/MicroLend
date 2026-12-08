@@ -1,0 +1,10 @@
+/backend/microlend
+/backend/data.json
+/backend/*.test
+/frontend/node_modules/
+/frontend/dist/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
