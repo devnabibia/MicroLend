@@ -1,0 +1,23 @@
+{
+  "borrowers": null,
+  "loans": null,
+  "b_seq": 0,
+  "l_seq": 0,
+  "r_seq": 0,
+  "users": [
+    {
+      "user": {
+        "id": "U-1",
+        "username": "admin",
+        "full_name": "Administrator",
+        "role": "admin",
+        "active": true,
+        "created_at": "2026-12-08T13:47:18.8372692Z"
+      },
+      "password_hash": "pbkdf2$120000$gmATTlChQ3NOvieJCERNYA$7tksMFkd+8JBlFTB6PU2lJTS/RsywZOUASps2UHyctw"
+    }
+  ],
+  "u_seq": 1,
+  "audit": null,
+  "a_seq": 0
+}

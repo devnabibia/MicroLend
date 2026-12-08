@@ -1,0 +1,1195 @@
+// Microfinance Loan Management API
+//
+// Features: borrower registration, loan applications & approval workflow,
+// repayment schedules (flat or reducing balance), repayments, penalty
+// calculations and loan tracking / portfolio reporting.
+//
+// Requirements: Go 1.22+ (uses method-aware ServeMux patterns). No dependencies.
+// Run:  go run main.go            (listens on :8080, override with PORT)
+//
+// Endpoints
+//   POST /borrowers                      register borrower
+//   GET  /borrowers                      list borrowers
+//   GET  /borrowers/{id}                 get borrower
+//   GET  /borrowers/{id}/loans           loans of a borrower
+//
+//   POST /loans                          apply for a loan
+//   GET  /loans?status=active            list loans (optional status filter)
+//   GET  /loans/{id}                     get loan
+//   POST /loans/{id}/approve             approve application
+//   POST /loans/{id}/reject              reject application   {"reason": "..."}
+//   POST /loans/{id}/disburse            disburse + generate schedule
+//
+//   GET  /loans/{id}/schedule            repayment schedule (penalties up to ?as_of=YYYY-MM-DD)
+//   POST /loans/{id}/repayments          record repayment
+//   GET  /loans/{id}/repayments          list repayments
+//   GET  /loans/{id}/penalties           penalty breakdown per installment
+//   GET  /loans/{id}/tracking            balances, arrears, next due, progress
+//
+//   GET  /overdue                        all loans with overdue installments
+//   GET  /portfolio                      portfolio summary
+//   GET  /health
+//
+// Example:
+//   curl -X POST localhost:8080/borrowers -d '{"full_name":"Jane Wanjiru","national_id":"12345678","phone":"0712345678","address":"Eldoret","monthly_income":30000}'
+//   curl -X POST localhost:8080/loans -d '{"borrower_id":"B-1","principal":50000,"annual_interest_rate":24,"term_installments":6,"frequency":"monthly","interest_method":"reducing"}'
+//   curl -X POST localhost:8080/loans/L-1/approve
+//   curl -X POST localhost:8080/loans/L-1/disburse
+//   curl -X POST localhost:8080/loans/L-1/repayments -d '{"amount":9000}'
+
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// ---------------------------------------------------------------------------
+// Models
+// ---------------------------------------------------------------------------
+
+type Borrower struct {
+	ID            string    `json:"id"`
+	FullName      string    `json:"full_name"`
+	NationalID    string    `json:"national_id"`
+	Phone         string    `json:"phone"`
+	Address       string    `json:"address,omitempty"`
+	MonthlyIncome float64   `json:"monthly_income,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+type LoanStatus string
+
+const (
+	StatusPending    LoanStatus = "pending"
+	StatusApproved   LoanStatus = "approved"
+	StatusRejected   LoanStatus = "rejected"
+	StatusActive     LoanStatus = "active"
+	StatusCompleted  LoanStatus = "completed"
+	StatusWrittenOff LoanStatus = "written_off"
+)
+
+type Installment struct {
+	Number         int       `json:"number"`
+	DueDate        time.Time `json:"due_date"`
+	Principal      float64   `json:"principal"`
+	Interest       float64   `json:"interest"`
+	Total          float64   `json:"total"`
+	PaidPrincipal  float64   `json:"paid_principal"`
+	PaidInterest   float64   `json:"paid_interest"`
+	PenaltyAccrued float64   `json:"penalty_accrued"`
+	PenaltyPaid    float64   `json:"penalty_paid"`
+	Outstanding    float64   `json:"outstanding"` // principal+interest+penalty still owed
+	DaysOverdue    int       `json:"days_overdue"`
+	Status         string    `json:"status"` // pending | partial | paid | overdue
+	LastAccrual    time.Time `json:"last_accrual"`
+}
+
+type Loan struct {
+	ID                 string        `json:"id"`
+	BorrowerID         string        `json:"borrower_id"`
+	Principal          float64       `json:"principal"`
+	AnnualInterestRate float64       `json:"annual_interest_rate"` // percent
+	TermInstallments   int           `json:"term_installments"`
+	Frequency          string        `json:"frequency"`           // weekly | biweekly | monthly
+	InterestMethod     string        `json:"interest_method"`     // flat | reducing
+	PenaltyRateDaily   float64       `json:"penalty_rate_daily"`  // percent of overdue amount per day
+	PenaltyCapPercent  float64       `json:"penalty_cap_percent"` // max penalty per installment, % of installment
+	Purpose            string        `json:"purpose,omitempty"`
+	Status             LoanStatus    `json:"status"`
+	RejectionReason    string        `json:"rejection_reason,omitempty"`
+	CreatedBy          string        `json:"created_by,omitempty"`
+	ApprovedBy         string        `json:"approved_by,omitempty"`
+	DisbursedBy        string        `json:"disbursed_by,omitempty"`
+	WrittenOffAt       *time.Time    `json:"written_off_at,omitempty"`
+	WriteOffReason     string        `json:"write_off_reason,omitempty"`
+	WriteOffAmount     float64       `json:"write_off_amount,omitempty"`
+	AppliedAt          time.Time     `json:"applied_at"`
+	ApprovedAt         *time.Time    `json:"approved_at,omitempty"`
+	DisbursedAt        *time.Time    `json:"disbursed_at,omitempty"`
+	CompletedAt        *time.Time    `json:"completed_at,omitempty"`
+	Schedule           []Installment `json:"-"`
+	Repayments         []Repayment   `json:"-"`
+}
+
+type Allocation struct {
+	Installment int     `json:"installment"`
+	Penalty     float64 `json:"penalty"`
+	Interest    float64 `json:"interest"`
+	Principal   float64 `json:"principal"`
+}
+
+type Repayment struct {
+	ID          string       `json:"id"`
+	LoanID      string       `json:"loan_id"`
+	Amount      float64      `json:"amount"`
+	Method      string       `json:"method,omitempty"` // cash | mpesa | bank ...
+	Reference   string       `json:"reference,omitempty"`
+	PaidAt      time.Time    `json:"paid_at"`
+	Allocations []Allocation `json:"allocations"`
+
+	Reversed      bool       `json:"reversed,omitempty"`
+	ReversedAt    *time.Time `json:"reversed_at,omitempty"`
+	ReversedBy    string     `json:"reversed_by,omitempty"`
+	ReverseReason string     `json:"reverse_reason,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// Store (in-memory; swap for a database in production)
+// ---------------------------------------------------------------------------
+
+type Store struct {
+	mu        sync.RWMutex
+	borrowers map[string]*Borrower
+	loans     map[string]*Loan
+	bSeq      int
+	lSeq      int
+	rSeq      int
+	path      string
+	users     map[string]*User
+	uSeq      int
+	auditLog  []AuditEntry
+	aSeq      int
+}
+
+func NewStore(path string) *Store {
+	return &Store{borrowers: map[string]*Borrower{}, loans: map[string]*Loan{}, users: map[string]*User{}, path: path}
+}
+
+// ---------------------------------------------------------------------------
+// Persistence (JSON snapshot file, written atomically after every mutation)
+// ---------------------------------------------------------------------------
+
+type loanRecord struct {
+	Loan       Loan          `json:"loan"`
+	Schedule   []Installment `json:"schedule"`
+	Repayments []Repayment   `json:"repayments"`
+}
+
+type snapshot struct {
+	Borrowers []*Borrower  `json:"borrowers"`
+	Loans     []loanRecord `json:"loans"`
+	BSeq      int          `json:"b_seq"`
+	LSeq      int          `json:"l_seq"`
+	RSeq      int          `json:"r_seq"`
+	Users     []userRecord `json:"users"`
+	USeq      int          `json:"u_seq"`
+	Audit     []AuditEntry `json:"audit"`
+	ASeq      int          `json:"a_seq"`
+}
+
+// save must be called with the write lock held.
+func (st *Store) save() {
+	if st.path == "" {
+		return
+	}
+	snap := snapshot{BSeq: st.bSeq, LSeq: st.lSeq, RSeq: st.rSeq, USeq: st.uSeq, ASeq: st.aSeq, Audit: st.auditLog}
+	for _, u := range st.users {
+		snap.Users = append(snap.Users, userRecord{User: *u, PasswordHash: u.PasswordHash})
+	}
+	for _, b := range st.borrowers {
+		snap.Borrowers = append(snap.Borrowers, b)
+	}
+	for _, l := range st.loans {
+		snap.Loans = append(snap.Loans, loanRecord{Loan: *l, Schedule: l.Schedule, Repayments: l.Repayments})
+	}
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		log.Printf("persist: %v", err)
+		return
+	}
+	tmp := st.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		log.Printf("persist: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, st.path); err != nil {
+		log.Printf("persist: %v", err)
+	}
+}
+
+func (st *Store) load() error {
+	if st.path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(st.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var snap snapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return err
+	}
+	st.bSeq, st.lSeq, st.rSeq = snap.BSeq, snap.LSeq, snap.RSeq
+	st.uSeq, st.aSeq, st.auditLog = snap.USeq, snap.ASeq, snap.Audit
+	for _, ur := range snap.Users {
+		u := ur.User
+		u.PasswordHash = ur.PasswordHash
+		st.users[u.ID] = &u
+	}
+	for _, b := range snap.Borrowers {
+		st.borrowers[b.ID] = b
+	}
+	for i := range snap.Loans {
+		rec := snap.Loans[i]
+		l := rec.Loan
+		l.Schedule, l.Repayments = rec.Schedule, rec.Repayments
+		st.loans[l.ID] = &l
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+func round2(v float64) float64 { return math.Round(v*100) / 100 }
+
+func dateOnly(t time.Time) time.Time {
+	y, m, d := t.UTC().Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+func today() time.Time { return dateOnly(time.Now()) }
+
+func parseDate(s string) (time.Time, error) {
+	t, err := time.Parse("2006-01-02", s)
+	if err != nil {
+		return time.Time{}, errors.New("date must be in YYYY-MM-DD format")
+	}
+	return t, nil
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type, Authorization", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func decode(r *http.Request, v any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("invalid JSON body: %v", err)
+	}
+	return nil
+}
+
+func asOfParam(r *http.Request) (time.Time, error) {
+	if s := r.URL.Query().Get("as_of"); s != "" {
+		return parseDate(s)
+	}
+	return today(), nil
+}
+
+// ---------------------------------------------------------------------------
+// Schedule generation
+// ---------------------------------------------------------------------------
+
+func periodsPerYear(freq string) float64 {
+	switch freq {
+	case "weekly":
+		return 52
+	case "biweekly":
+		return 26
+	default:
+		return 12
+	}
+}
+
+func dueDate(start time.Time, freq string, n int) time.Time {
+	switch freq {
+	case "weekly":
+		return start.AddDate(0, 0, 7*n)
+	case "biweekly":
+		return start.AddDate(0, 0, 14*n)
+	default:
+		return start.AddDate(0, n, 0)
+	}
+}
+
+func buildSchedule(l *Loan, start time.Time) []Installment {
+	n := l.TermInstallments
+	rp := l.AnnualInterestRate / 100 / periodsPerYear(l.Frequency)
+	sched := make([]Installment, 0, n)
+	balance := l.Principal
+
+	var emi float64
+	if l.InterestMethod == "reducing" && rp > 0 {
+		emi = l.Principal * rp / (1 - math.Pow(1+rp, -float64(n)))
+	}
+
+	for i := 1; i <= n; i++ {
+		var principal, interest float64
+		switch {
+		case l.InterestMethod == "flat":
+			principal = round2(l.Principal / float64(n))
+			interest = round2(l.Principal * rp)
+		case rp == 0:
+			principal = round2(l.Principal / float64(n))
+		default:
+			interest = round2(balance * rp)
+			principal = round2(emi - interest)
+		}
+		if i == n { // absorb rounding differences in the last installment
+			principal = round2(balance)
+		}
+		balance = round2(balance - principal)
+		sched = append(sched, Installment{
+			Number:    i,
+			DueDate:   dueDate(start, l.Frequency, i),
+			Principal: principal,
+			Interest:  interest,
+			Total:     round2(principal + interest),
+		})
+	}
+	return sched
+}
+
+// ---------------------------------------------------------------------------
+// Penalty calculation
+// ---------------------------------------------------------------------------
+
+// accrue adds penalties to every overdue installment up to asOf (inclusive).
+// Penalty = unpaid (principal+interest) * daily rate * overdue days, capped at
+// PenaltyCapPercent of the installment total. It mutates l.Schedule, so call it
+// on a clone for read-only views.
+func accrue(l *Loan, asOf time.Time) {
+	for i := range l.Schedule {
+		in := &l.Schedule[i]
+		owed := round2(in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest)
+		if owed <= 0.004 {
+			continue
+		}
+		start := in.DueDate
+		if in.LastAccrual.After(start) {
+			start = in.LastAccrual
+		}
+		days := int(asOf.Sub(start).Hours() / 24)
+		if days <= 0 {
+			continue
+		}
+		pen := owed * l.PenaltyRateDaily / 100 * float64(days)
+		maxPen := in.Total * l.PenaltyCapPercent / 100
+		if in.PenaltyAccrued+pen > maxPen {
+			pen = maxPen - in.PenaltyAccrued
+		}
+		if pen < 0 {
+			pen = 0
+		}
+		in.PenaltyAccrued = round2(in.PenaltyAccrued + pen)
+		in.LastAccrual = start.AddDate(0, 0, days)
+	}
+}
+
+// refresh fills the derived fields (status, outstanding, days overdue).
+func refresh(l *Loan, asOf time.Time) {
+	for i := range l.Schedule {
+		in := &l.Schedule[i]
+		piOwed := round2(in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest)
+		penOwed := round2(in.PenaltyAccrued - in.PenaltyPaid)
+		in.Outstanding = round2(piOwed + penOwed)
+		in.DaysOverdue = 0
+		switch {
+		case piOwed <= 0.004 && penOwed <= 0.004:
+			in.Status = "paid"
+		case piOwed > 0.004 && asOf.After(in.DueDate):
+			in.Status = "overdue"
+			in.DaysOverdue = int(asOf.Sub(in.DueDate).Hours() / 24)
+		case in.PaidPrincipal+in.PaidInterest > 0:
+			in.Status = "partial"
+		default:
+			in.Status = "pending"
+		}
+	}
+}
+
+// view returns a copy of the loan with penalties accrued to asOf, safe to read.
+func view(l *Loan, asOf time.Time) *Loan {
+	c := *l
+	c.Schedule = append([]Installment(nil), l.Schedule...)
+	if l.WrittenOffAt != nil && asOf.After(*l.WrittenOffAt) {
+		asOf = *l.WrittenOffAt // penalties stop accruing once written off
+	}
+	accrue(&c, asOf)
+	refresh(&c, asOf)
+	return &c
+}
+
+// ---------------------------------------------------------------------------
+// Tracking
+// ---------------------------------------------------------------------------
+
+type Tracking struct {
+	LoanID               string       `json:"loan_id"`
+	Status               LoanStatus   `json:"status"`
+	AsOf                 string       `json:"as_of"`
+	Principal            float64      `json:"principal"`
+	TotalScheduled       float64      `json:"total_scheduled"` // principal + interest
+	TotalPaid            float64      `json:"total_paid"`
+	PrincipalOutstanding float64      `json:"principal_outstanding"`
+	InterestOutstanding  float64      `json:"interest_outstanding"`
+	PenaltyAccrued       float64      `json:"penalty_accrued"`
+	PenaltyPaid          float64      `json:"penalty_paid"`
+	PenaltyOutstanding   float64      `json:"penalty_outstanding"`
+	TotalOutstanding     float64      `json:"total_outstanding"`
+	ArrearsAmount        float64      `json:"arrears_amount"` // overdue principal+interest
+	OverdueInstallments  int          `json:"overdue_installments"`
+	MaxDaysOverdue       int          `json:"max_days_overdue"`
+	PaidInstallments     int          `json:"paid_installments"`
+	ProgressPercent      float64      `json:"progress_percent"`
+	NextDue              *Installment `json:"next_due,omitempty"`
+	LastPaymentAt        *time.Time   `json:"last_payment_at,omitempty"`
+}
+
+func track(l *Loan, asOf time.Time) Tracking {
+	v := view(l, asOf)
+	t := Tracking{LoanID: v.ID, Status: v.Status, AsOf: asOf.Format("2006-01-02"), Principal: v.Principal}
+	var scheduledPI, paidPI float64
+	for i := range v.Schedule {
+		in := v.Schedule[i]
+		scheduledPI += in.Principal + in.Interest
+		paidPI += in.PaidPrincipal + in.PaidInterest
+		t.PrincipalOutstanding += in.Principal - in.PaidPrincipal
+		t.InterestOutstanding += in.Interest - in.PaidInterest
+		t.PenaltyAccrued += in.PenaltyAccrued
+		t.PenaltyPaid += in.PenaltyPaid
+		if in.Status == "paid" {
+			t.PaidInstallments++
+		}
+		if in.Status == "overdue" {
+			t.OverdueInstallments++
+			t.ArrearsAmount += in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest
+			if in.DaysOverdue > t.MaxDaysOverdue {
+				t.MaxDaysOverdue = in.DaysOverdue
+			}
+		}
+		if t.NextDue == nil && in.Status != "paid" {
+			c := in
+			t.NextDue = &c
+		}
+	}
+	for _, r := range v.Repayments {
+		if r.Reversed {
+			continue
+		}
+		t.TotalPaid += r.Amount
+		p := r.PaidAt
+		t.LastPaymentAt = &p
+	}
+	t.TotalScheduled = round2(scheduledPI)
+	t.PrincipalOutstanding = round2(t.PrincipalOutstanding)
+	t.InterestOutstanding = round2(t.InterestOutstanding)
+	t.PenaltyAccrued = round2(t.PenaltyAccrued)
+	t.PenaltyPaid = round2(t.PenaltyPaid)
+	t.PenaltyOutstanding = round2(t.PenaltyAccrued - t.PenaltyPaid)
+	t.TotalOutstanding = round2(t.PrincipalOutstanding + t.InterestOutstanding + t.PenaltyOutstanding)
+	t.ArrearsAmount = round2(t.ArrearsAmount)
+	t.TotalPaid = round2(t.TotalPaid)
+	if scheduledPI > 0 {
+		t.ProgressPercent = round2(paidPI / scheduledPI * 100)
+	}
+	return t
+}
+
+// ---------------------------------------------------------------------------
+// Server
+// ---------------------------------------------------------------------------
+
+type Server struct {
+	st      *Store
+	secret  []byte
+	limiter *throttle
+}
+
+func NewServer(st *Store, secret []byte) *Server {
+	return &Server{st: st, secret: secret, limiter: newThrottle()}
+}
+
+func sortUsers(u []*User) {
+	sort.Slice(u, func(i, j int) bool { return u[i].CreatedAt.Before(u[j].CreatedAt) })
+}
+
+func (s *Server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]string{"status": "ok"})
+	})
+
+	mux.HandleFunc("POST /auth/login", s.login)
+	mux.HandleFunc("GET /auth/me", s.need(RoleOfficer, s.me))
+	mux.HandleFunc("POST /auth/password", s.need(RoleOfficer, s.changePassword))
+	mux.HandleFunc("GET /users", s.need(RoleAdmin, s.listUsers))
+	mux.HandleFunc("POST /users", s.need(RoleAdmin, s.createUser))
+	mux.HandleFunc("POST /users/{id}/active", s.need(RoleAdmin, s.setActive))
+	mux.HandleFunc("GET /audit", s.need(RoleManager, s.auditLog))
+
+	mux.HandleFunc("POST /borrowers", s.need(RoleOfficer, s.createBorrower))
+	mux.HandleFunc("GET /borrowers", s.need(RoleOfficer, s.listBorrowers))
+	mux.HandleFunc("GET /borrowers/{id}", s.need(RoleOfficer, s.getBorrower))
+	mux.HandleFunc("GET /borrowers/{id}/loans", s.need(RoleOfficer, s.borrowerLoans))
+
+	mux.HandleFunc("POST /loans", s.need(RoleOfficer, s.applyLoan))
+	mux.HandleFunc("GET /loans", s.need(RoleOfficer, s.listLoans))
+	mux.HandleFunc("GET /loans/{id}", s.need(RoleOfficer, s.getLoan))
+	mux.HandleFunc("POST /loans/{id}/approve", s.need(RoleManager, s.approveLoan))
+	mux.HandleFunc("POST /loans/{id}/reject", s.need(RoleManager, s.rejectLoan))
+	mux.HandleFunc("POST /loans/{id}/disburse", s.need(RoleManager, s.disburseLoan))
+
+	mux.HandleFunc("GET /loans/{id}/schedule", s.need(RoleOfficer, s.getSchedule))
+	mux.HandleFunc("POST /loans/{id}/repayments", s.need(RoleOfficer, s.addRepayment))
+	mux.HandleFunc("GET /loans/{id}/repayments", s.need(RoleOfficer, s.listRepayments))
+	mux.HandleFunc("POST /loans/{id}/repayments/{rid}/reverse", s.need(RoleManager, s.reverseRepayment))
+	mux.HandleFunc("POST /loans/{id}/writeoff", s.need(RoleManager, s.writeOff))
+	mux.HandleFunc("GET /reminders", s.need(RoleOfficer, s.reminders))
+	mux.HandleFunc("GET /loans/{id}/penalties", s.need(RoleOfficer, s.getPenalties))
+	mux.HandleFunc("GET /loans/{id}/tracking", s.need(RoleOfficer, s.getTracking))
+
+	mux.HandleFunc("GET /overdue", s.need(RoleOfficer, s.overdue))
+	mux.HandleFunc("GET /portfolio", s.need(RoleOfficer, s.portfolio))
+	return mux
+}
+
+// handler mounts the API under /api and, when STATIC_DIR is set, serves the built
+// React app (with SPA fallback) from /. Without STATIC_DIR the API is also served at /
+// so the Vite dev proxy (which strips /api) keeps working.
+func (s *Server) handler() http.Handler {
+	api := s.routes()
+	top := http.NewServeMux()
+	top.Handle("/api/", http.StripPrefix("/api", api))
+	if dir := os.Getenv("STATIC_DIR"); dir != "" {
+		top.Handle("/", spa(dir))
+	} else {
+		top.Handle("/", api)
+	}
+	return cors(logging(top))
+}
+
+func spa(dir string) http.Handler {
+	fs := http.FileServer(http.Dir(dir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := filepath.Join(dir, filepath.Clean("/"+r.URL.Path))
+		if fi, err := os.Stat(p); err != nil || fi.IsDir() {
+			r.URL.Path = "/"
+		}
+		fs.ServeHTTP(w, r)
+	})
+}
+
+// cors allows the React dev server (or any origin listed in CORS_ORIGIN) to call the API.
+func cors(next http.Handler) http.Handler {
+	origin := os.Getenv("CORS_ORIGIN")
+	if origin == "" {
+		origin = "*"
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", origin)
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func logging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		log.Printf("%s %s (%s)", r.Method, r.URL.Path, time.Since(start))
+	})
+}
+
+// ----- Borrowers -----------------------------------------------------------
+
+func (s *Server) createBorrower(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		FullName      string  `json:"full_name"`
+		NationalID    string  `json:"national_id"`
+		Phone         string  `json:"phone"`
+		Address       string  `json:"address"`
+		MonthlyIncome float64 `json:"monthly_income"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	in.FullName, in.NationalID, in.Phone = strings.TrimSpace(in.FullName), strings.TrimSpace(in.NationalID), strings.TrimSpace(in.Phone)
+	if in.FullName == "" || in.NationalID == "" || in.Phone == "" {
+		writeErr(w, 400, "full_name, national_id and phone are required")
+		return
+	}
+	if in.MonthlyIncome < 0 {
+		writeErr(w, 400, "monthly_income cannot be negative")
+		return
+	}
+
+	s.st.mu.Lock()
+	defer s.st.mu.Unlock()
+	for _, b := range s.st.borrowers {
+		if b.NationalID == in.NationalID {
+			writeErr(w, 409, "a borrower with this national_id already exists")
+			return
+		}
+	}
+	s.st.bSeq++
+	b := &Borrower{
+		ID: fmt.Sprintf("B-%d", s.st.bSeq), FullName: in.FullName, NationalID: in.NationalID,
+		Phone: in.Phone, Address: in.Address, MonthlyIncome: in.MonthlyIncome, CreatedAt: time.Now().UTC(),
+	}
+	s.st.borrowers[b.ID] = b
+	s.audit(r, "borrower.create", b.ID, b.FullName)
+	s.st.save()
+	writeJSON(w, 201, b)
+}
+
+func (s *Server) listBorrowers(w http.ResponseWriter, r *http.Request) {
+	s.st.mu.RLock()
+	defer s.st.mu.RUnlock()
+	out := make([]*Borrower, 0, len(s.st.borrowers))
+	for _, b := range s.st.borrowers {
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) getBorrower(w http.ResponseWriter, r *http.Request) {
+	s.st.mu.RLock()
+	defer s.st.mu.RUnlock()
+	b, ok := s.st.borrowers[r.PathValue("id")]
+	if !ok {
+		writeErr(w, 404, "borrower not found")
+		return
+	}
+	writeJSON(w, 200, b)
+}
+
+func (s *Server) borrowerLoans(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.st.mu.RLock()
+	defer s.st.mu.RUnlock()
+	if _, ok := s.st.borrowers[id]; !ok {
+		writeErr(w, 404, "borrower not found")
+		return
+	}
+	out := []*Loan{}
+	for _, l := range s.st.loans {
+		if l.BorrowerID == id {
+			out = append(out, l)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].AppliedAt.Before(out[j].AppliedAt) })
+	writeJSON(w, 200, out)
+}
+
+// ----- Loans ---------------------------------------------------------------
+
+func (s *Server) applyLoan(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		BorrowerID         string   `json:"borrower_id"`
+		Principal          float64  `json:"principal"`
+		AnnualInterestRate float64  `json:"annual_interest_rate"`
+		TermInstallments   int      `json:"term_installments"`
+		Frequency          string   `json:"frequency"`
+		InterestMethod     string   `json:"interest_method"`
+		PenaltyRateDaily   *float64 `json:"penalty_rate_daily"`
+		PenaltyCapPercent  *float64 `json:"penalty_cap_percent"`
+		Purpose            string   `json:"purpose"`
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if in.Frequency == "" {
+		in.Frequency = "monthly"
+	}
+	if in.InterestMethod == "" {
+		in.InterestMethod = "reducing"
+	}
+	penRate, penCap := 0.1, 50.0
+	if in.PenaltyRateDaily != nil {
+		penRate = *in.PenaltyRateDaily
+	}
+	if in.PenaltyCapPercent != nil {
+		penCap = *in.PenaltyCapPercent
+	}
+
+	switch {
+	case in.Principal <= 0:
+		writeErr(w, 400, "principal must be greater than 0")
+		return
+	case in.AnnualInterestRate < 0 || in.AnnualInterestRate > 200:
+		writeErr(w, 400, "annual_interest_rate must be between 0 and 200")
+		return
+	case in.TermInstallments < 1 || in.TermInstallments > 120:
+		writeErr(w, 400, "term_installments must be between 1 and 120")
+		return
+	case in.Frequency != "weekly" && in.Frequency != "biweekly" && in.Frequency != "monthly":
+		writeErr(w, 400, "frequency must be weekly, biweekly or monthly")
+		return
+	case in.InterestMethod != "flat" && in.InterestMethod != "reducing":
+		writeErr(w, 400, "interest_method must be flat or reducing")
+		return
+	case penRate < 0 || penRate > 5:
+		writeErr(w, 400, "penalty_rate_daily must be between 0 and 5 (percent)")
+		return
+	case penCap < 0 || penCap > 500:
+		writeErr(w, 400, "penalty_cap_percent must be between 0 and 500")
+		return
+	}
+
+	s.st.mu.Lock()
+	defer s.st.mu.Unlock()
+	if _, ok := s.st.borrowers[in.BorrowerID]; !ok {
+		writeErr(w, 404, "borrower not found")
+		return
+	}
+	for _, l := range s.st.loans {
+		if l.BorrowerID == in.BorrowerID &&
+			(l.Status == StatusPending || l.Status == StatusApproved || l.Status == StatusActive) {
+			writeErr(w, 409, fmt.Sprintf("borrower already has an open loan (%s, %s)", l.ID, l.Status))
+			return
+		}
+	}
+	s.st.lSeq++
+	l := &Loan{
+		ID: fmt.Sprintf("L-%d", s.st.lSeq), BorrowerID: in.BorrowerID, Principal: round2(in.Principal),
+		AnnualInterestRate: in.AnnualInterestRate, TermInstallments: in.TermInstallments,
+		Frequency: in.Frequency, InterestMethod: in.InterestMethod,
+		PenaltyRateDaily: penRate, PenaltyCapPercent: penCap, Purpose: in.Purpose,
+		Status: StatusPending, AppliedAt: time.Now().UTC(), CreatedBy: userFrom(r).Username,
+	}
+	s.st.loans[l.ID] = l
+	s.audit(r, "loan.apply", l.ID, fmt.Sprintf("borrower %s, principal %.2f", l.BorrowerID, l.Principal))
+	s.st.save()
+	writeJSON(w, 201, l)
+}
+
+func (s *Server) listLoans(w http.ResponseWriter, r *http.Request) {
+	status := r.URL.Query().Get("status")
+	s.st.mu.RLock()
+	defer s.st.mu.RUnlock()
+	out := []*Loan{}
+	for _, l := range s.st.loans {
+		if status == "" || string(l.Status) == status {
+			out = append(out, l)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].AppliedAt.Before(out[j].AppliedAt) })
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) getLoan(w http.ResponseWriter, r *http.Request) {
+	s.st.mu.RLock()
+	defer s.st.mu.RUnlock()
+	l, ok := s.st.loans[r.PathValue("id")]
+	if !ok {
+		writeErr(w, 404, "loan not found")
+		return
+	}
+	writeJSON(w, 200, l)
+}
+
+func (s *Server) approveLoan(w http.ResponseWriter, r *http.Request) {
+	s.st.mu.Lock()
+	defer s.st.mu.Unlock()
+	l, ok := s.st.loans[r.PathValue("id")]
+	if !ok {
+		writeErr(w, 404, "loan not found")
+		return
+	}
+	if l.Status != StatusPending {
+		writeErr(w, 409, "only pending loans can be approved (current status: "+string(l.Status)+")")
+		return
+	}
+	if u := userFrom(r); l.CreatedBy == u.Username && u.Role != RoleAdmin {
+		writeErr(w, 403, "four-eyes rule: you cannot approve a loan you created")
+		return
+	}
+	now := time.Now().UTC()
+	l.Status, l.ApprovedAt, l.ApprovedBy = StatusApproved, &now, userFrom(r).Username
+	s.audit(r, "loan.approve", l.ID, "")
+	s.st.save()
+	writeJSON(w, 200, l)
+}
+
+func (s *Server) rejectLoan(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Reason string `json:"reason"`
+	}
+	if r.ContentLength != 0 {
+		if err := decode(r, &in); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	s.st.mu.Lock()
+	defer s.st.mu.Unlock()
+	l, ok := s.st.loans[r.PathValue("id")]
+	if !ok {
+		writeErr(w, 404, "loan not found")
+		return
+	}
+	if l.Status != StatusPending {
+		writeErr(w, 409, "only pending loans can be rejected (current status: "+string(l.Status)+")")
+		return
+	}
+	l.Status, l.RejectionReason = StatusRejected, in.Reason
+	s.audit(r, "loan.reject", l.ID, in.Reason)
+	s.st.save()
+	writeJSON(w, 200, l)
+}
+
+func (s *Server) disburseLoan(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Date string `json:"date"` // optional YYYY-MM-DD disbursement date
+	}
+	if r.ContentLength != 0 {
+		if err := decode(r, &in); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	start := today()
+	if in.Date != "" {
+		d, err := parseDate(in.Date)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		start = d
+	}
+	s.st.mu.Lock()
+	defer s.st.mu.Unlock()
+	l, ok := s.st.loans[r.PathValue("id")]
+	if !ok {
+		writeErr(w, 404, "loan not found")
+		return
+	}
+	if l.Status != StatusApproved {
+		writeErr(w, 409, "only approved loans can be disbursed (current status: "+string(l.Status)+")")
+		return
+	}
+	l.Schedule = buildSchedule(l, start)
+	for i := range l.Schedule {
+		l.Schedule[i].LastAccrual = l.Schedule[i].DueDate
+	}
+	t := start
+	l.Status, l.DisbursedAt, l.DisbursedBy = StatusActive, &t, userFrom(r).Username
+	s.audit(r, "loan.disburse", l.ID, fmt.Sprintf("%.2f on %s", l.Principal, start.Format("2006-01-02")))
+	s.st.save()
+	writeJSON(w, 200, map[string]any{"loan": l, "schedule": view(l, today()).Schedule})
+}
+
+// ----- Schedule, repayments, penalties, tracking -------------------------------
+
+func (s *Server) loanView(w http.ResponseWriter, r *http.Request) (*Loan, time.Time, bool) {
+	asOf, err := asOfParam(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return nil, asOf, false
+	}
+	s.st.mu.RLock()
+	defer s.st.mu.RUnlock()
+	l, ok := s.st.loans[r.PathValue("id")]
+	if !ok {
+		writeErr(w, 404, "loan not found")
+		return nil, asOf, false
+	}
+	return view(l, asOf), asOf, true
+}
+
+func (s *Server) getSchedule(w http.ResponseWriter, r *http.Request) {
+	v, _, ok := s.loanView(w, r)
+	if !ok {
+		return
+	}
+	if len(v.Schedule) == 0 {
+		writeErr(w, 409, "schedule is generated when the loan is disbursed")
+		return
+	}
+	var totalInterest, totalPayable float64
+	for _, in := range v.Schedule {
+		totalInterest += in.Interest
+		totalPayable += in.Total
+	}
+	writeJSON(w, 200, map[string]any{
+		"loan_id": v.ID, "total_interest": round2(totalInterest),
+		"total_payable": round2(totalPayable), "installments": v.Schedule,
+	})
+}
+
+func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Amount    float64 `json:"amount"`
+		Method    string  `json:"method"`
+		Reference string  `json:"reference"`
+		PaidAt    string  `json:"paid_at"` // optional YYYY-MM-DD
+	}
+	if err := decode(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if in.Amount <= 0 {
+		writeErr(w, 400, "amount must be greater than 0")
+		return
+	}
+	paidAt := today()
+	if in.PaidAt != "" {
+		d, err := parseDate(in.PaidAt)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		paidAt = d
+	}
+
+	s.st.mu.Lock()
+	defer s.st.mu.Unlock()
+	l, ok := s.st.loans[r.PathValue("id")]
+	if !ok {
+		writeErr(w, 404, "loan not found")
+		return
+	}
+	if l.Status != StatusActive {
+		writeErr(w, 409, "repayments can only be made on active loans (current status: "+string(l.Status)+")")
+		return
+	}
+	if paidAt.Before(*l.DisbursedAt) {
+		writeErr(w, 400, "paid_at cannot be before the disbursement date")
+		return
+	}
+	if last := lastActiveRepayment(l); last != nil && paidAt.Before(dateOnly(last.PaidAt)) {
+		writeErr(w, 400, "paid_at cannot be before the previous repayment date")
+		return
+	}
+
+	accrue(l, paidAt)
+	refresh(l, paidAt)
+	var totalOwed float64
+	for _, inst := range l.Schedule {
+		totalOwed += inst.Outstanding
+	}
+	totalOwed = round2(totalOwed)
+	if in.Amount > totalOwed+0.004 {
+		writeErr(w, 422, fmt.Sprintf("amount exceeds total outstanding balance of %.2f", totalOwed))
+		return
+	}
+
+	allocs := allocate(l, in.Amount)
+
+	s.st.rSeq++
+	rep := Repayment{
+		ID: fmt.Sprintf("R-%d", s.st.rSeq), LoanID: l.ID, Amount: round2(in.Amount),
+		Method: in.Method, Reference: in.Reference, PaidAt: paidAt, Allocations: allocs,
+	}
+	l.Repayments = append(l.Repayments, rep)
+	s.audit(r, "repayment.record", l.ID, fmt.Sprintf("%s %.2f", rep.ID, rep.Amount))
+
+	refresh(l, paidAt)
+	complete := true
+	for _, inst := range l.Schedule {
+		if inst.Status != "paid" {
+			complete = false
+			break
+		}
+	}
+	if complete {
+		now := time.Now().UTC()
+		l.Status, l.CompletedAt = StatusCompleted, &now
+	}
+	s.st.save()
+	writeJSON(w, 201, map[string]any{"repayment": rep, "loan_status": l.Status})
+}
+
+func (s *Server) listRepayments(w http.ResponseWriter, r *http.Request) {
+	s.st.mu.RLock()
+	defer s.st.mu.RUnlock()
+	l, ok := s.st.loans[r.PathValue("id")]
+	if !ok {
+		writeErr(w, 404, "loan not found")
+		return
+	}
+	reps := l.Repayments
+	if reps == nil {
+		reps = []Repayment{}
+	}
+	writeJSON(w, 200, reps)
+}
+
+func (s *Server) getPenalties(w http.ResponseWriter, r *http.Request) {
+	v, asOf, ok := s.loanView(w, r)
+	if !ok {
+		return
+	}
+	type row struct {
+		Installment    int     `json:"installment"`
+		DueDate        string  `json:"due_date"`
+		DaysOverdue    int     `json:"days_overdue"`
+		OverdueAmount  float64 `json:"overdue_amount"`
+		PenaltyAccrued float64 `json:"penalty_accrued"`
+		PenaltyPaid    float64 `json:"penalty_paid"`
+		PenaltyDue     float64 `json:"penalty_due"`
+		CapReached     bool    `json:"cap_reached"`
+	}
+	rows := []row{}
+	var accruedTotal, paidTotal float64
+	for _, in := range v.Schedule {
+		if in.PenaltyAccrued == 0 && in.DaysOverdue == 0 {
+			continue
+		}
+		rows = append(rows, row{
+			Installment: in.Number, DueDate: in.DueDate.Format("2006-01-02"), DaysOverdue: in.DaysOverdue,
+			OverdueAmount:  round2(in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest),
+			PenaltyAccrued: in.PenaltyAccrued, PenaltyPaid: in.PenaltyPaid,
+			PenaltyDue: round2(in.PenaltyAccrued - in.PenaltyPaid),
+			CapReached: in.PenaltyAccrued >= round2(in.Total*v.PenaltyCapPercent/100),
+		})
+		accruedTotal += in.PenaltyAccrued
+		paidTotal += in.PenaltyPaid
+	}
+	writeJSON(w, 200, map[string]any{
+		"loan_id": v.ID, "as_of": asOf.Format("2006-01-02"),
+		"penalty_rate_daily_percent": v.PenaltyRateDaily, "penalty_cap_percent": v.PenaltyCapPercent,
+		"total_accrued": round2(accruedTotal), "total_paid": round2(paidTotal),
+		"total_due": round2(accruedTotal - paidTotal), "installments": rows,
+	})
+}
+
+func (s *Server) getTracking(w http.ResponseWriter, r *http.Request) {
+	asOf, err := asOfParam(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	s.st.mu.RLock()
+	defer s.st.mu.RUnlock()
+	l, ok := s.st.loans[r.PathValue("id")]
+	if !ok {
+		writeErr(w, 404, "loan not found")
+		return
+	}
+	writeJSON(w, 200, track(l, asOf))
+}
+
+// ----- Portfolio -------------------------------------------------------------
+
+func (s *Server) overdue(w http.ResponseWriter, r *http.Request) {
+	asOf, err := asOfParam(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	s.st.mu.RLock()
+	defer s.st.mu.RUnlock()
+	out := []Tracking{}
+	for _, l := range s.st.loans {
+		if l.Status != StatusActive {
+			continue
+		}
+		if t := track(l, asOf); t.OverdueInstallments > 0 {
+			out = append(out, t)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].MaxDaysOverdue > out[j].MaxDaysOverdue })
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) portfolio(w http.ResponseWriter, r *http.Request) {
+	asOf, err := asOfParam(r)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	s.st.mu.RLock()
+	defer s.st.mu.RUnlock()
+
+	counts := map[LoanStatus]int{}
+	var writtenOff float64
+	var disbursed, principalOut, interestOut, penOut, arrears, collected, par float64
+	var atRisk int
+	for _, l := range s.st.loans {
+		counts[l.Status]++
+		if l.Status == StatusWrittenOff {
+			writtenOff += l.WriteOffAmount
+		}
+		if l.Status != StatusActive && l.Status != StatusCompleted {
+			continue
+		}
+		disbursed += l.Principal
+		t := track(l, asOf)
+		collected += t.TotalPaid
+		if l.Status == StatusActive {
+			principalOut += t.PrincipalOutstanding
+			interestOut += t.InterestOutstanding
+			penOut += t.PenaltyOutstanding
+			arrears += t.ArrearsAmount
+			if t.OverdueInstallments > 0 {
+				atRisk++
+				par += t.PrincipalOutstanding
+			}
+		}
+	}
+	parPct := 0.0
+	if principalOut > 0 {
+		parPct = round2(par / principalOut * 100)
+	}
+	writeJSON(w, 200, map[string]any{
+		"as_of": asOf.Format("2006-01-02"), "borrowers": len(s.st.borrowers),
+		"loans_by_status": counts, "total_disbursed": round2(disbursed),
+		"total_collected": round2(collected), "principal_outstanding": round2(principalOut),
+		"interest_outstanding": round2(interestOut), "penalty_outstanding": round2(penOut),
+		"arrears_amount": round2(arrears), "written_off_amount": round2(writtenOff), "loans_overdue": atRisk,
+		"portfolio_at_risk_percent": parPct,
+	})
+}
+
+// ---------------------------------------------------------------------------
+
+func main() {
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	dataFile := os.Getenv("DATA_FILE")
+	if dataFile == "" {
+		dataFile = "data.json"
+	}
+	st := NewStore(dataFile)
+	if err := st.load(); err != nil {
+		log.Fatalf("loading %s: %v", dataFile, err)
+	}
+	user, pass := os.Getenv("ADMIN_USERNAME"), os.Getenv("ADMIN_PASSWORD")
+	if user == "" {
+		user = "admin"
+	}
+	if pass == "" {
+		pass = "admin12345"
+	}
+	if ensureAdmin(st, user, pass) {
+		log.Printf("created initial admin account %q - change this password immediately (set ADMIN_PASSWORD to choose one)", user)
+	}
+	srv := NewServer(st, loadSecret())
+	log.Printf("Microfinance Loan API listening on :%s", port)
+	log.Fatal(http.ListenAndServe(":"+port, srv.handler()))
+}
