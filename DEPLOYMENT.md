@@ -1,58 +1,53 @@
 # MicroLend deployment
 
-## Render (recommended)
+## Firebase Firestore + Render
 
-1. Push this repository to GitHub and create a new Blueprint in Render.
-2. Select this repository and let Render read `render.yaml`.
-3. Add a managed PostgreSQL database in Render (or use an existing PostgreSQL 14+ database).
-4. Copy the database's **Internal Database URL** into the web service's `DATABASE_URL` environment variable. Keep the database and web service in the same Render region.
-5. Set the required `ADMIN_PASSWORD` secret when prompted. Use a unique password of at least 12 characters.
-6. Deploy. Render generates `JWT_SECRET`. The Go API creates the `microlend_state` table automatically on startup.
-7. Open the service URL. The React application and Go API are served by the same service.
+MicroLend uses Firebase Cloud Firestore for persistent application state. The Go API stores its current application snapshot in the Firestore document `microlend/state`.
 
-When `DATABASE_URL` is configured, PostgreSQL is used for the legacy snapshot state. If it is absent, the app falls back to `DATA_FILE` JSON-file storage. Existing JSON files are not imported automatically.
+### 1. Create the Firebase project
 
-## Local production-style run
+1. Open the [Firebase Console](https://console.firebase.google.com/) and create a project.
+2. In **Build → Firestore Database**, create a database in production mode and choose a region close to your Render service.
+3. Open **Project settings → Service accounts** and generate a private key for a service account. Keep this JSON private.
 
-```bash
-docker build -t microlend .
-docker run --rm -p 8080:8080 \
-  -e DATABASE_URL='postgres://USER:PASSWORD@HOST:5432/DATABASE?sslmode=require' \
-  -e ADMIN_PASSWORD='replace-with-a-strong-password' \
-  -e JWT_SECRET='replace-with-a-random-secret-at-least-32-characters' \
-  microlend
+### 2. Configure Render
+
+1. Create a Render Web Service from this GitHub repository and select the `master` branch.
+2. Use the repository's `render.yaml` Blueprint settings (Docker runtime, health check at `/health`).
+3. Set these environment variables in Render:
+   - `FIREBASE_PROJECT_ID`: the Firebase project ID.
+   - `FIREBASE_SERVICE_ACCOUNT_JSON`: the complete service-account JSON contents. Add it as a secret; never commit it to Git.
+   - `ADMIN_PASSWORD`: a unique password of at least 12 characters.
+   - `JWT_SECRET`: generate a random secret of at least 32 characters.
+4. Deploy. The API verifies Firestore connectivity on startup and creates the initial administrator account if the database has no users.
+
+### 3. Firestore access rules
+
+The Go server uses the Firebase service account through Google Application Credentials. Do not expose Firestore client credentials in the browser. Keep the service account private and restrict who can edit Render environment variables.
+
+### Local run
+
+Set `FIREBASE_PROJECT_ID` and `FIREBASE_SERVICE_ACCOUNT_JSON` in your environment, then run:
+
+```powershell
+cd backend
+go mod tidy
+go run .
 ```
 
-For local development without PostgreSQL, leave `DATABASE_URL` unset and the app uses `DATA_FILE` (default `data.json`).
+For local development without Firebase, leave the Firebase variables unset and the app uses its local JSON file. Do not use local file storage for a public production deployment.
 
-## Data and operational limitations
+## Storage design and current limits
 
-- Normal application reads and writes still use the legacy JSONB snapshot. The normalized tables are being populated incrementally and are not yet the authoritative source of truth.
-- Run only one application instance with this snapshot storage. Multiple instances can overwrite one another's state. A normalized, transaction-oriented schema is required before horizontal scaling or high-volume production use.
-- Existing JSON files are not automatically imported into PostgreSQL. The explicit normalized backfill command only copies a snapshot that is already loaded from PostgreSQL; it does not import an external JSON file.
-- Back up the database regularly and test restoring backups.
-- Money is currently represented as `float64`; migrate to integer minor currency units before processing material customer funds.
+- The current implementation stores the complete application snapshot in one Firestore document at `microlend/state`. Firestore documents have a 1 MiB size limit, and a single document is not appropriate for high write concurrency or a large lending portfolio.
+- This is a migration step to Firebase persistence, not yet a fully normalized Firestore data model. Before scaling to many concurrent staff or a substantial loan book, split borrowers, loans, repayments, users and audit events into separate collections and use Firestore transactions for multi-record operations.
+- Existing PostgreSQL data is not automatically copied into Firestore. Export and validate it before switching a live installation.
+- Money is currently represented as Go `float64`; migrate to integer minor currency units before processing material customer funds.
+- Back up Firestore regularly and test restoring backups.
 - Change the initial administrator password immediately after first login.
 - Configure HTTPS at the hosting provider and restrict staff access to trusted users.
 - SMS reminders are prepared for staff; the system does not send messages automatically.
 
+## Legacy PostgreSQL code
 
-## PostgreSQL schema migration status
-
-At startup, the API applies the embedded migration at `backend/migrations/001_normalized_schema.sql`. The migration is recorded in `schema_migrations` and guarded by a PostgreSQL advisory transaction lock. It creates relational tables for borrowers, loans, installments, repayments, repayment allocations, staff accounts and audit logs, with foreign keys, uniqueness rules, checks and indexes. Monetary columns use `NUMERIC(18,2)`.
-
-**Transition warning:** the API still reads and writes its existing `microlend_state` JSONB snapshot. After a snapshot is already present in PostgreSQL, run the one-off backfill command below to copy its borrowers, loans, schedules, repayments, allocations, staff accounts and audit events into normalized tables. The command is idempotent and leaves the original snapshot untouched. It does not yet switch normal application reads/writes to normalized tables.
-
-### Backfill an existing PostgreSQL snapshot
-
-Run this as a one-off task using the same image and `DATABASE_URL` as the service:
-
-```bash
-docker run --rm \\
-  -e DATABASE_URL='postgres://USER:PASSWORD@HOST:5432/DATABASE?sslmode=require' \\
-  microlend --backfill-normalized
-```
-
-The command exits after printing imported record counts. It requires a snapshot already stored in the `microlend_state` table. It is safe to rerun after a partial failure. Keep a database backup before running it.
-
-Repayment persistence note: when PostgreSQL is enabled, recording a repayment now writes the normalized borrower/loan/schedule/repayment records and the legacy JSONB snapshot in one database transaction. If either write fails, neither is committed and the API returns an error rather than acknowledging an incomplete repayment.
+The repository retains its previous PostgreSQL migration and integration-test code for now, but the Render configuration and runtime prefer Firebase when `FIREBASE_SERVICE_ACCOUNT_JSON` is configured. Remove the legacy PostgreSQL path after the Firestore migration and data-validation work is complete.
