@@ -35,3 +35,10 @@ For local development without PostgreSQL, leave `DATABASE_URL` unset and the app
 - Change the initial administrator password immediately after first login.
 - Configure HTTPS at the hosting provider and restrict staff access to trusted users.
 - SMS reminders are prepared for staff; the system does not send messages automatically.
+
+
+## PostgreSQL schema migration status
+
+At startup, the API applies the embedded migration at `backend/migrations/001_normalized_schema.sql`. The migration is recorded in `schema_migrations` and guarded by a PostgreSQL advisory transaction lock. It creates relational tables for borrowers, loans, installments, repayments, repayment allocations, staff accounts and audit logs, with foreign keys, uniqueness rules, checks and indexes. Monetary columns use `NUMERIC(18,2)`.
+
+**Transition warning:** the API still reads and writes its existing `microlend_state` JSONB snapshot. The normalized tables are schema groundwork only; this migration does not backfill existing snapshot data or switch application reads/writes to relational tables. Do not treat normalized persistence as complete yet. The next stage is a tested import/backfill and transactional repository cutover.
