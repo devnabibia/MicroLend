@@ -319,6 +319,9 @@ func (st *Store) load() error {
 		rec := snap.Loans[i]
 		l := rec.Loan
 		l.Schedule, l.Repayments = rec.Schedule, rec.Repayments
+		if err := validateLoanMoney(&l); err != nil {
+			return fmt.Errorf("invalid monetary data for loan %s: %w", l.ID, err)
+		}
 		st.loans[l.ID] = &l
 	}
 	return nil
@@ -351,6 +354,47 @@ func maxInt64(a, b int64) int64 {
 
 func fromMinorUnits(cents int64) float64 {
 	return float64(cents) / 100
+}
+
+func validateNonNegativeMoney(field string, value float64) error {
+	if value < 0 {
+		return fmt.Errorf("%s must not be negative", field)
+	}
+	if _, err := toMinorUnits(value); err != nil {
+		return fmt.Errorf("%s is not a valid monetary amount: %w", field, err)
+	}
+	return nil
+}
+
+// validateLoanMoney prevents corrupt legacy snapshots from being loaded and
+// later silently treated as zero by cent-based reports or repayment logic.
+func validateLoanMoney(l *Loan) error {
+	if err := validateNonNegativeMoney("principal", l.Principal); err != nil { return err }
+	if err := validateNonNegativeMoney("write_off_amount", l.WriteOffAmount); err != nil { return err }
+	for i, in := range l.Schedule {
+		prefix := fmt.Sprintf("schedule[%d]", i)
+		for field, value := range map[string]float64{
+			"principal": in.Principal, "interest": in.Interest, "total": in.Total,
+			"paid_principal": in.PaidPrincipal, "paid_interest": in.PaidInterest,
+			"penalty_accrued": in.PenaltyAccrued, "penalty_paid": in.PenaltyPaid,
+			"outstanding": in.Outstanding,
+		} {
+			if err := validateNonNegativeMoney(prefix+"."+field, value); err != nil { return err }
+		}
+	}
+	for i, rp := range l.Repayments {
+		prefix := fmt.Sprintf("repayments[%d]", i)
+		if err := validateNonNegativeMoney(prefix+".amount", rp.Amount); err != nil { return err }
+		for j, allocation := range rp.Allocations {
+			ap := fmt.Sprintf("%s.allocations[%d]", prefix, j)
+			for field, value := range map[string]float64{
+				"penalty": allocation.Penalty, "interest": allocation.Interest, "principal": allocation.Principal,
+			} {
+				if err := validateNonNegativeMoney(ap+"."+field, value); err != nil { return err }
+			}
+		}
+	}
+	return nil
 }
 
 // round2 is retained at the JSON/storage boundary while financial operations
