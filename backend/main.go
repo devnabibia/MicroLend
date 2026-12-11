@@ -1251,12 +1251,24 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 	oldAuditLog := append([]AuditEntry(nil), s.st.auditLog...)
 	accrue(l, paidAt)
 	refresh(l, paidAt)
-	var totalOwed float64
+	var totalOwedCents int64
 	for _, inst := range l.Schedule {
-		totalOwed += inst.Outstanding
+		owedCents, err := toMinorUnits(inst.Outstanding)
+		if err != nil {
+			*l = oldLoan
+			s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+			s.st.auditLog = oldAuditLog
+			writeErr(w, 500, "loan outstanding balance is invalid")
+			return
+		}
+		totalOwedCents += owedCents
 	}
-	totalOwed = round2(totalOwed)
-	if in.Amount > totalOwed+0.004 {
+	amountCents, _ := toMinorUnits(in.Amount)
+	if amountCents > totalOwedCents {
+		totalOwed := fromMinorUnits(totalOwedCents)
+		*l = oldLoan
+		s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+		s.st.auditLog = oldAuditLog
 		writeErr(w, 422, fmt.Sprintf("amount exceeds total outstanding balance of %.2f", totalOwed))
 		return
 	}
