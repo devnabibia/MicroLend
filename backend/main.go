@@ -958,6 +958,33 @@ func (s *Server) borrowerLoans(w http.ResponseWriter, r *http.Request) {
 
 // ----- Loans ---------------------------------------------------------------
 
+// validateLoanApplicationTerms rejects non-finite and unsupported values before an
+// application can enter the approval queue. Monetary principal is stored in cents.
+func validateLoanApplicationTerms(principal, annualRate, penaltyRate, penaltyCap float64, term int, frequency, method string) error {
+	if _, err := toMinorUnits(principal); err != nil || principal <= 0 || hasSubCentPrecision(principal) {
+		return errors.New("principal must be a positive amount with cent precision")
+	}
+	if math.IsNaN(annualRate) || math.IsInf(annualRate, 0) || annualRate < 0 || annualRate > 200 {
+		return errors.New("annual_interest_rate must be between 0 and 200")
+	}
+	if term < 1 || term > 120 {
+		return errors.New("term_installments must be between 1 and 120")
+	}
+	if frequency != "weekly" && frequency != "biweekly" && frequency != "monthly" {
+		return errors.New("frequency must be weekly, biweekly or monthly")
+	}
+	if method != "flat" && method != "reducing" {
+		return errors.New("interest_method must be flat or reducing")
+	}
+	if math.IsNaN(penaltyRate) || math.IsInf(penaltyRate, 0) || penaltyRate < 0 || penaltyRate > 5 {
+		return errors.New("penalty_rate_daily must be between 0 and 5 (percent)")
+	}
+	if math.IsNaN(penaltyCap) || math.IsInf(penaltyCap, 0) || penaltyCap < 0 || penaltyCap > 500 {
+		return errors.New("penalty_cap_percent must be between 0 and 500")
+	}
+	return nil
+}
+
 func (s *Server) applyLoan(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		BorrowerID         string   `json:"borrower_id"`
@@ -988,30 +1015,8 @@ func (s *Server) applyLoan(w http.ResponseWriter, r *http.Request) {
 		penCap = *in.PenaltyCapPercent
 	}
 
-	switch {
-	case in.Principal <= 0:
-		writeErr(w, 400, "principal must be greater than 0")
-		return
-	case hasSubCentPrecision(in.Principal):
-		writeErr(w, 400, "principal must not contain fractions of a cent")
-		return
-	case in.AnnualInterestRate < 0 || in.AnnualInterestRate > 200:
-		writeErr(w, 400, "annual_interest_rate must be between 0 and 200")
-		return
-	case in.TermInstallments < 1 || in.TermInstallments > 120:
-		writeErr(w, 400, "term_installments must be between 1 and 120")
-		return
-	case in.Frequency != "weekly" && in.Frequency != "biweekly" && in.Frequency != "monthly":
-		writeErr(w, 400, "frequency must be weekly, biweekly or monthly")
-		return
-	case in.InterestMethod != "flat" && in.InterestMethod != "reducing":
-		writeErr(w, 400, "interest_method must be flat or reducing")
-		return
-	case penRate < 0 || penRate > 5:
-		writeErr(w, 400, "penalty_rate_daily must be between 0 and 5 (percent)")
-		return
-	case penCap < 0 || penCap > 500:
-		writeErr(w, 400, "penalty_cap_percent must be between 0 and 500")
+	if err := validateLoanApplicationTerms(in.Principal, in.AnnualInterestRate, penRate, penCap, in.TermInstallments, in.Frequency, in.InterestMethod); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
