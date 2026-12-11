@@ -596,49 +596,56 @@ type Tracking struct {
 func track(l *Loan, asOf time.Time) Tracking {
 	v := view(l, asOf)
 	t := Tracking{LoanID: v.ID, Status: v.Status, AsOf: asOf.Format("2006-01-02"), Principal: v.Principal}
-	var scheduledPI, paidPI float64
+	toCents := func(value float64) int64 {
+		cents, err := toMinorUnits(value)
+		if err != nil { return 0 }
+		return cents
+	}
+	var scheduledPI, paidPI int64
+	var principalOutstanding, interestOutstanding int64
+	var penaltyAccrued, penaltyPaid, arrears, totalPaid int64
 	for i := range v.Schedule {
 		in := v.Schedule[i]
-		scheduledPI += in.Principal + in.Interest
-		paidPI += in.PaidPrincipal + in.PaidInterest
-		t.PrincipalOutstanding += in.Principal - in.PaidPrincipal
-		t.InterestOutstanding += in.Interest - in.PaidInterest
-		t.PenaltyAccrued += in.PenaltyAccrued
-		t.PenaltyPaid += in.PenaltyPaid
-		if in.Status == "paid" {
-			t.PaidInstallments++
-		}
+		principal, interest := toCents(in.Principal), toCents(in.Interest)
+		paidPrincipal, paidInterest := toCents(in.PaidPrincipal), toCents(in.PaidInterest)
+		scheduledPI += principal + interest
+		paidPI += paidPrincipal + paidInterest
+		principalOutstanding += principal - paidPrincipal
+		interestOutstanding += interest - paidInterest
+		penaltyAccrued += toCents(in.PenaltyAccrued)
+		penaltyPaid += toCents(in.PenaltyPaid)
+		if in.Status == "paid" { t.PaidInstallments++ }
 		if in.Status == "overdue" {
 			t.OverdueInstallments++
-			t.ArrearsAmount += in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest
-			if in.DaysOverdue > t.MaxDaysOverdue {
-				t.MaxDaysOverdue = in.DaysOverdue
-			}
+			arrears += principal + interest - paidPrincipal - paidInterest
+			if in.DaysOverdue > t.MaxDaysOverdue { t.MaxDaysOverdue = in.DaysOverdue }
 		}
 		if t.NextDue == nil && in.Status != "paid" {
 			c := in
 			t.NextDue = &c
 		}
 	}
-	for _, r := range v.Repayments {
-		if r.Reversed {
-			continue
-		}
-		t.TotalPaid += r.Amount
-		p := r.PaidAt
+	for _, repayment := range v.Repayments {
+		if repayment.Reversed { continue }
+		totalPaid += toCents(repayment.Amount)
+		p := repayment.PaidAt
 		t.LastPaymentAt = &p
 	}
-	t.TotalScheduled = round2(scheduledPI)
-	t.PrincipalOutstanding = round2(t.PrincipalOutstanding)
-	t.InterestOutstanding = round2(t.InterestOutstanding)
-	t.PenaltyAccrued = round2(t.PenaltyAccrued)
-	t.PenaltyPaid = round2(t.PenaltyPaid)
-	t.PenaltyOutstanding = round2(t.PenaltyAccrued - t.PenaltyPaid)
-	t.TotalOutstanding = round2(t.PrincipalOutstanding + t.InterestOutstanding + t.PenaltyOutstanding)
-	t.ArrearsAmount = round2(t.ArrearsAmount)
-	t.TotalPaid = round2(t.TotalPaid)
+	if principalOutstanding < 0 { principalOutstanding = 0 }
+	if interestOutstanding < 0 { interestOutstanding = 0 }
+	penaltyOutstanding := penaltyAccrued - penaltyPaid
+	if penaltyOutstanding < 0 { penaltyOutstanding = 0 }
+	t.TotalScheduled = fromMinorUnits(scheduledPI)
+	t.PrincipalOutstanding = fromMinorUnits(principalOutstanding)
+	t.InterestOutstanding = fromMinorUnits(interestOutstanding)
+	t.PenaltyAccrued = fromMinorUnits(penaltyAccrued)
+	t.PenaltyPaid = fromMinorUnits(penaltyPaid)
+	t.PenaltyOutstanding = fromMinorUnits(penaltyOutstanding)
+	t.TotalOutstanding = fromMinorUnits(principalOutstanding + interestOutstanding + penaltyOutstanding)
+	t.ArrearsAmount = fromMinorUnits(arrears)
+	t.TotalPaid = fromMinorUnits(totalPaid)
 	if scheduledPI > 0 {
-		t.ProgressPercent = round2(paidPI / scheduledPI * 100)
+		t.ProgressPercent = round2(float64(paidPI) / float64(scheduledPI) * 100)
 	}
 	return t
 }
