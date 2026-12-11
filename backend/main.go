@@ -363,6 +363,9 @@ func validateNonNegativeMoney(field string, value float64) error {
 	if _, err := toMinorUnits(value); err != nil {
 		return fmt.Errorf("%s is not a valid monetary amount: %w", field, err)
 	}
+	if hasSubCentPrecision(value) {
+		return fmt.Errorf("%s contains fractions of a cent", field)
+	}
 	return nil
 }
 
