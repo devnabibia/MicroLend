@@ -1284,6 +1284,10 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "repayments can only be made on active loans (current status: "+string(l.Status)+")")
 		return
 	}
+	if l.DisbursedAt == nil {
+		writeErr(w, 409, "loan has no disbursement date; repayment recording is unavailable")
+		return
+	}
 	if paidAt.Before(*l.DisbursedAt) {
 		writeErr(w, 400, "paid_at cannot be before the disbursement date")
 		return
