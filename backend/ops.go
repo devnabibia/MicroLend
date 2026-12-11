@@ -178,7 +178,11 @@ func (s *Server) reverseRepayment(w http.ResponseWriter, r *http.Request) {
 	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
 	now := time.Now().UTC()
 	rp.Reversed, rp.ReversedAt, rp.ReversedBy, rp.ReverseReason = true, &now, userFrom(r).Username, in.Reason
-	rebuild(l)
+	if err := rebuild(l); err != nil {
+		*l = oldLoan
+		writeErr(w, http.StatusConflict, "repayment reversal could not be safely replayed: "+err.Error())
+		return
+	}
 	s.audit(r, "repayment.reverse", l.ID, fmt.Sprintf("%s %.2f: %s", rp.ID, rp.Amount, in.Reason))
 	if err := s.saveLoanMutationLocked(l); err != nil {
 		*l = oldLoan
