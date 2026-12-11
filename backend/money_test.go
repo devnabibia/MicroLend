@@ -84,3 +84,14 @@ func TestValidateLoanMoneyAcceptsCentPrecisionValues(t *testing.T) {
 		t.Fatalf("valid cent amounts rejected: %v", err)
 	}
 }
+
+func TestValidateLoanMoneyRejectsSubCentPersistedValues(t *testing.T) {
+	loan := Loan{Principal: 10.001}
+	if err := validateLoanMoney(&loan); err == nil {
+		t.Fatal("expected sub-cent principal to be rejected")
+	}
+	loan = Loan{Principal: 10, Schedule: []Installment{{Principal: 10, Interest: 0.001}}}
+	if err := validateLoanMoney(&loan); err == nil {
+		t.Fatal("expected sub-cent schedule interest to be rejected")
+	}
+}
