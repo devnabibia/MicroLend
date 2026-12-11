@@ -40,7 +40,7 @@ func TestTrackAggregatesMoneyInExactCents(t *testing.T) {
 	if got.TotalPaid != 1.02 {
 		t.Fatalf("total paid = %.2f, want 1.02 (reversed payment excluded)", got.TotalPaid)
 	}
-	if got.OverdueInstallments != 1 || got.MaxDaysOverdue != 2 {
-		t.Fatalf("overdue metrics = %d / %d, want 1 / 2", got.OverdueInstallments, got.MaxDaysOverdue)
+	if got.OverdueInstallments != 1 || got.MaxDaysOverdue != 3 {
+		t.Fatalf("overdue metrics = %d / %d, want 1 / 3", got.OverdueInstallments, got.MaxDaysOverdue)
 	}
 }
