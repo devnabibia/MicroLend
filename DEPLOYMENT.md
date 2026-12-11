@@ -1,6 +1,8 @@
 # MicroLend deployment
 
-## Firebase Firestore + Render
+## Persistent storage + Render
+
+Production startup now refuses to run with local JSON-only storage because Render's container filesystem is not a durable database. Configure either Firebase Firestore or PostgreSQL before deploying.
 
 MicroLend uses Firebase Cloud Firestore for persistent application state. The Go API stores its current application snapshot in the Firestore document `microlend/state`.
 
@@ -17,15 +19,18 @@ MicroLend uses Firebase Cloud Firestore for persistent application state. The Go
 3. Set these environment variables in Render:
    - `FIREBASE_PROJECT_ID`: the Firebase project ID.
    - `FIREBASE_SERVICE_ACCOUNT_JSON`: the complete service-account JSON contents. Add it as a secret; never commit it to Git.
+   - Alternatively, configure `DATABASE_URL` with a PostgreSQL connection string. If both database options are present, Firebase currently takes precedence.
    - `ADMIN_PASSWORD`: a unique password of at least 12 characters.
    - `JWT_SECRET`: generate a random secret of at least 32 characters.
-4. Deploy. The API verifies Firestore connectivity on startup and creates the initial administrator account if the database has no users.
+4. Deploy. The API verifies the configured database on startup and creates the initial administrator account if the database has no users.
 
 ### 3. Firestore access rules
 
 The Go server uses the Firebase service account through Google Application Credentials. Do not expose Firestore client credentials in the browser. Keep the service account private and restrict who can edit Render environment variables.
 
-### Local run
+#For a separately hosted frontend, set `CORS_ORIGIN` to a comma-separated list of exact trusted origins (for example, `https://app.example.com`). Same-origin deployments do not need this setting. Wildcard CORS is no longer the default.
+
+## Local run
 
 Set `FIREBASE_PROJECT_ID` and `FIREBASE_SERVICE_ACCOUNT_JSON` in your environment, then run:
 
