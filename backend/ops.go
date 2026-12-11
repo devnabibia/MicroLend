@@ -147,6 +147,10 @@ func (s *Server) reverseRepayment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "repayments can only be reversed on active or completed loans")
 		return
 	}
+	if l.DisbursedAt == nil {
+		writeErr(w, 409, "loan has no disbursement date; repayment reversal is unavailable")
+		return
+	}
 	var rp *Repayment
 	for i := range l.Repayments {
 		if l.Repayments[i].ID == r.PathValue("rid") {
