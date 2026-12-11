@@ -1,16 +1,9 @@
-databases:
-  - name: microlend-db
-    databaseName: microlend
-    user: microlend
-    plan: free
-    region: frankfurt
-
 services:
   - type: web
     name: microlend
     runtime: docker
     plan: free
-    region: frankfurt
+    region: oregon
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
@@ -19,9 +12,7 @@ services:
       - key: STATIC_DIR
         value: /app/frontend/dist
       - key: DATABASE_URL
-        fromDatabase:
-          name: microlend-db
-          property: connectionString
+        sync: false
       - key: APP_ENV
         value: production
       - key: ADMIN_USERNAME
