@@ -64,7 +64,7 @@ Put it behind HTTPS (e.g. Caddy/nginx). Without `JWT_SECRET`, a random secret is
 | GET | `/overdue`, `/portfolio` | officer |
 
 ## Known limits / next steps
-- Financial migration is in progress: a checked integer-minor-unit conversion helper now defines cent rounding, and loan principals/repayment inputs reject sub-cent values. Existing schedule, penalty, allocation, and aggregate calculations still contain `float64`; complete integer-cent migration and reconciliation tests remain required before production use.
+- Financial precision has been hardened for core lending operations: schedule generation, penalty accrual, repayment allocation, loan tracking, portfolio totals, and report aggregation use integer cents. Loan principal and repayment inputs reject sub-cent values, and repayment overpayments are checked against cent-accurate balances. API and persisted model fields still use `float64` at the JSON/storage boundary, and a full legacy-data reconciliation plus broader financial review is still required before production use.
 - Production startup now refuses local JSON-only storage. Configure `DATABASE_URL` or Firebase credentials; JSON files are for local development only.
 - Tokens are not revocable before expiry (disabling a user does block them immediately).
 - No loan restructuring/top-ups, recoveries on written-off loans, or automatic SMS/email sending (needs a gateway such as Africa's Talking / Twilio).
