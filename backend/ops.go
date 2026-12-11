@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -14,7 +13,21 @@ import (
 // allocate applies a payment to the schedule, oldest installment first:
 // penalty -> interest -> principal. Penalties must already be accrued to the payment date.
 func allocate(l *Loan, amount float64) []Allocation {
-	remaining := round2(amount)
+	// Allocation is a monetary operation: convert every value to integer cents
+	// before comparing, subtracting, or distributing it.
+	remaining, err := toMinorUnits(amount)
+	if err != nil || remaining <= 0 {
+		return nil
+	}
+	cents := func(v float64) int64 {
+		n, conversionErr := toMinorUnits(v)
+		if conversionErr != nil {
+			return 0
+		}
+		return n
+	}
+	asMoney := func(v int64) float64 { return fromMinorUnits(v) }
+
 	var allocs []Allocation
 	for i := range l.Schedule {
 		if remaining <= 0 {
@@ -22,18 +35,24 @@ func allocate(l *Loan, amount float64) []Allocation {
 		}
 		inst := &l.Schedule[i]
 		a := Allocation{Installment: inst.Number}
-		pay := func(owed float64) float64 {
-			x := math.Min(remaining, math.Max(owed, 0))
-			remaining = round2(remaining - x)
-			return round2(x)
+		pay := func(owed int64) int64 {
+			if owed < 0 {
+				owed = 0
+			}
+			x := remaining
+			if x > owed {
+				x = owed
+			}
+			remaining -= x
+			return x
 		}
-		a.Penalty = pay(inst.PenaltyAccrued - inst.PenaltyPaid)
-		a.Interest = pay(inst.Interest - inst.PaidInterest)
-		a.Principal = pay(inst.Principal - inst.PaidPrincipal)
-		inst.PenaltyPaid = round2(inst.PenaltyPaid + a.Penalty)
-		inst.PaidInterest = round2(inst.PaidInterest + a.Interest)
-		inst.PaidPrincipal = round2(inst.PaidPrincipal + a.Principal)
-		if a.Penalty+a.Interest+a.Principal > 0 {
+		a.Penalty = asMoney(pay(cents(inst.PenaltyAccrued) - cents(inst.PenaltyPaid)))
+		a.Interest = asMoney(pay(cents(inst.Interest) - cents(inst.PaidInterest)))
+		a.Principal = asMoney(pay(cents(inst.Principal) - cents(inst.PaidPrincipal)))
+		inst.PenaltyPaid = asMoney(cents(inst.PenaltyPaid) + cents(a.Penalty))
+		inst.PaidInterest = asMoney(cents(inst.PaidInterest) + cents(a.Interest))
+		inst.PaidPrincipal = asMoney(cents(inst.PaidPrincipal) + cents(a.Principal))
+		if cents(a.Penalty)+cents(a.Interest)+cents(a.Principal) > 0 {
 			allocs = append(allocs, a)
 		}
 	}
