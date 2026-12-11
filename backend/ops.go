@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"context"
 	"fmt"
 	"net/http"
@@ -70,7 +71,13 @@ func lastActiveRepayment(l *Loan) *Repayment {
 
 // rebuild resets the schedule and replays every non-reversed repayment in order, so
 // penalties and allocations are exactly what they would have been without the reversed payment.
-func rebuild(l *Loan) {
+func rebuild(l *Loan) error {
+	if l == nil {
+		return errors.New("cannot rebuild a nil loan")
+	}
+	if l.DisbursedAt == nil {
+		return errors.New("cannot rebuild repayments without a disbursement date")
+	}
 	for i := range l.Schedule {
 		in := &l.Schedule[i]
 		in.PaidPrincipal, in.PaidInterest, in.PenaltyAccrued, in.PenaltyPaid = 0, 0, 0, 0
@@ -98,6 +105,7 @@ func rebuild(l *Loan) {
 	if l.Status == StatusCompleted && !complete {
 		l.Status, l.CompletedAt = StatusActive, nil
 	}
+	return nil
 }
 
 // saveLoanMutationLocked persists a loan mutation and its audit snapshot together.
