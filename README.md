@@ -18,7 +18,9 @@ Go REST API (standard library only) + React (Vite) frontend.
 - **"As of" date** – recalculate penalties/arrears for any date
 - **CSV export** – loans list, repayment schedule, audit log
 - **Security** – PBKDF2-SHA256 password hashing, signed expiring tokens (12h), login lockout after 5 failures
-- JSON snapshot persistence (`data.json`) and unit/API tests (`go test ./...`)
+- Persistence adapters for PostgreSQL, Firebase Firestore, and local JSON development storage
+- PostgreSQL normalized tables with transactional writes and migration support
+- Unit/API tests plus PostgreSQL integration tests (`go test ./...` with `DATABASE_URL`)
 
 ## Run (development)
 ```bash
@@ -31,8 +33,8 @@ cd frontend
 npm install
 npm run dev        # http://localhost:5173 (proxies /api -> :8080)
 ```
-First start creates an `admin` account (password from `ADMIN_PASSWORD`; default `admin12345` – change it
-under *Account*). Then add officers/managers under *Staff*.
+First start creates an `admin` account (password from `ADMIN_PASSWORD`; default `admin12345` for local development only – change it
+under *Account*). Production requires `ADMIN_PASSWORD` and persistent storage. Then add officers/managers under *Staff*.
 
 ## Run (single binary, production)
 ```bash
@@ -43,7 +45,7 @@ STATIC_DIR=../frontend/dist JWT_SECRET=... ADMIN_PASSWORD=... ./microlend   # UI
 Put it behind HTTPS (e.g. Caddy/nginx). Without `JWT_SECRET`, a random secret is used and everyone is signed out on restart.
 
 ## Environment variables
-`PORT` (8080) · `DATA_FILE` (data.json) · `STATIC_DIR` · `JWT_SECRET` · `ADMIN_USERNAME` · `ADMIN_PASSWORD` · `CORS_ORIGIN` (default `*`; set it if the UI is hosted separately)
+`PORT` (8080) · `DATABASE_URL` (PostgreSQL) · `FIREBASE_PROJECT_ID` and `FIREBASE_SERVICE_ACCOUNT_JSON` (optional Firestore adapter) · `DATA_FILE` (local development only) · `STATIC_DIR` · `JWT_SECRET` · `ADMIN_USERNAME` · `ADMIN_PASSWORD` · `APP_ENV` · `CORS_ORIGIN` (comma-separated exact origins; same-origin by default)
 
 ## API (all except login need `Authorization: Bearer <token>`)
 | Method | Path | Min role |
@@ -62,6 +64,7 @@ Put it behind HTTPS (e.g. Caddy/nginx). Without `JWT_SECRET`, a random secret is
 | GET | `/overdue`, `/portfolio` | officer |
 
 ## Known limits / next steps
-- Money is `float64` rounded to 2 decimals; for production use integer minor units (cents) and a real database (PostgreSQL).
+- Money calculations still use Go `float64` rounded to 2 decimals. The PostgreSQL schema stores persisted amounts as `NUMERIC(18,2)`, but a complete integer-minor-unit calculation migration is still required before processing material customer funds.
+- Production startup now refuses local JSON-only storage. Configure `DATABASE_URL` or Firebase credentials; JSON files are for local development only.
 - Tokens are not revocable before expiry (disabling a user does block them immediately).
 - No loan restructuring/top-ups, recoveries on written-off loans, or automatic SMS/email sending (needs a gateway such as Africa's Talking / Twilio).
