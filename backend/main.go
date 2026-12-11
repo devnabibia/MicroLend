@@ -443,35 +443,50 @@ func buildSchedule(l *Loan, start time.Time) []Installment {
 	n := l.TermInstallments
 	rp := l.AnnualInterestRate / 100 / periodsPerYear(l.Frequency)
 	sched := make([]Installment, 0, n)
-	balance := l.Principal
-
-	var emi float64
-	if l.InterestMethod == "reducing" && rp > 0 {
-		emi = l.Principal * rp / (1 - math.Pow(1+rp, -float64(n)))
+	principalCents, err := toMinorUnits(l.Principal)
+	if err != nil || n <= 0 {
+		return sched
 	}
+	balance := principalCents
+
+	var emiCents int64
+	if l.InterestMethod == "reducing" && rp > 0 {
+		emi := fromMinorUnits(principalCents) * rp / (1 - math.Pow(1+rp, -float64(n)))
+		if converted, conversionErr := toMinorUnits(emi); conversionErr == nil {
+			emiCents = converted
+		}
+	}
+	basePrincipal := principalCents / int64(n)
 
 	for i := 1; i <= n; i++ {
-		var principal, interest float64
+		var principal, interest int64
 		switch {
 		case l.InterestMethod == "flat":
-			principal = round2(l.Principal / float64(n))
-			interest = round2(l.Principal * rp)
+			principal = basePrincipal
+			if rp > 0 {
+				interest, _ = toMinorUnits(fromMinorUnits(principalCents) * rp)
+			}
 		case rp == 0:
-			principal = round2(l.Principal / float64(n))
+			principal = basePrincipal
 		default:
-			interest = round2(balance * rp)
-			principal = round2(emi - interest)
+			interest, _ = toMinorUnits(fromMinorUnits(balance) * rp)
+			principal = emiCents - interest
+			if principal < 0 {
+				principal = 0
+			}
 		}
-		if i == n { // absorb rounding differences in the last installment
-			principal = round2(balance)
+		if i == n {
+			principal = balance // absorb every division/EMI rounding remainder
 		}
-		balance = round2(balance - principal)
+		balance -= principal
+		if balance < 0 {
+			balance = 0
+		}
+		total := principal + interest
 		sched = append(sched, Installment{
-			Number:    i,
-			DueDate:   dueDate(start, l.Frequency, i),
-			Principal: principal,
-			Interest:  interest,
-			Total:     round2(principal + interest),
+			Number: i, DueDate: dueDate(start, l.Frequency, i),
+			Principal: fromMinorUnits(principal), Interest: fromMinorUnits(interest),
+			Total: fromMinorUnits(total),
 		})
 	}
 	return sched
@@ -483,51 +498,56 @@ func buildSchedule(l *Loan, start time.Time) []Installment {
 
 // accrue adds penalties to every overdue installment up to asOf (inclusive).
 // Penalty = unpaid (principal+interest) * daily rate * overdue days, capped at
-// PenaltyCapPercent of the installment total. It mutates l.Schedule, so call it
-// on a clone for read-only views.
+// PenaltyCapPercent of the installment total. Monetary arithmetic is performed
+// in integer cents; the percentage calculation is rounded once per accrual.
 func accrue(l *Loan, asOf time.Time) {
+	toCents := func(v float64) int64 {
+		n, err := toMinorUnits(v)
+		if err != nil { return 0 }
+		return n
+	}
 	for i := range l.Schedule {
 		in := &l.Schedule[i]
-		owed := round2(in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest)
-		if owed <= 0.004 {
-			continue
-		}
+		owed := toCents(in.Principal) + toCents(in.Interest) - toCents(in.PaidPrincipal) - toCents(in.PaidInterest)
+		if owed <= 0 { continue }
 		start := in.DueDate
-		if in.LastAccrual.After(start) {
-			start = in.LastAccrual
-		}
+		if in.LastAccrual.After(start) { start = in.LastAccrual }
 		days := int(asOf.Sub(start).Hours() / 24)
-		if days <= 0 {
-			continue
-		}
-		pen := owed * l.PenaltyRateDaily / 100 * float64(days)
-		maxPen := in.Total * l.PenaltyCapPercent / 100
-		if in.PenaltyAccrued+pen > maxPen {
-			pen = maxPen - in.PenaltyAccrued
-		}
-		if pen < 0 {
-			pen = 0
-		}
-		in.PenaltyAccrued = round2(in.PenaltyAccrued + pen)
+		if days <= 0 { continue }
+		pen, err := toMinorUnits(fromMinorUnits(owed) * l.PenaltyRateDaily / 100 * float64(days))
+		if err != nil || pen < 0 { pen = 0 }
+		maxPen, err := toMinorUnits(fromMinorUnits(toCents(in.Total)) * l.PenaltyCapPercent / 100)
+		if err != nil || maxPen < 0 { maxPen = 0 }
+		accrued := toCents(in.PenaltyAccrued)
+		if accrued+pen > maxPen { pen = maxPen-accrued }
+		if pen < 0 { pen = 0 }
+		in.PenaltyAccrued = fromMinorUnits(accrued + pen)
 		in.LastAccrual = start.AddDate(0, 0, days)
 	}
 }
 
-// refresh fills the derived fields (status, outstanding, days overdue).
+// refresh fills derived monetary fields and status using integer-cent comparisons.
 func refresh(l *Loan, asOf time.Time) {
+	toCents := func(v float64) int64 {
+		n, err := toMinorUnits(v)
+		if err != nil { return 0 }
+		return n
+	}
 	for i := range l.Schedule {
 		in := &l.Schedule[i]
-		piOwed := round2(in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest)
-		penOwed := round2(in.PenaltyAccrued - in.PenaltyPaid)
-		in.Outstanding = round2(piOwed + penOwed)
+		piOwed := toCents(in.Principal) + toCents(in.Interest) - toCents(in.PaidPrincipal) - toCents(in.PaidInterest)
+		penOwed := toCents(in.PenaltyAccrued) - toCents(in.PenaltyPaid)
+		if piOwed < 0 { piOwed = 0 }
+		if penOwed < 0 { penOwed = 0 }
+		in.Outstanding = fromMinorUnits(piOwed + penOwed)
 		in.DaysOverdue = 0
 		switch {
-		case piOwed <= 0.004 && penOwed <= 0.004:
+		case piOwed == 0 && penOwed == 0:
 			in.Status = "paid"
-		case piOwed > 0.004 && asOf.After(in.DueDate):
+		case piOwed > 0 && asOf.After(in.DueDate):
 			in.Status = "overdue"
 			in.DaysOverdue = int(asOf.Sub(in.DueDate).Hours() / 24)
-		case in.PaidPrincipal+in.PaidInterest > 0:
+		case toCents(in.PaidPrincipal)+toCents(in.PaidInterest) > 0:
 			in.Status = "partial"
 		default:
 			in.Status = "pending"
@@ -540,7 +560,7 @@ func view(l *Loan, asOf time.Time) *Loan {
 	c := *l
 	c.Schedule = append([]Installment(nil), l.Schedule...)
 	if l.WrittenOffAt != nil && asOf.After(*l.WrittenOffAt) {
-		asOf = *l.WrittenOffAt // penalties stop accruing once written off
+		asOf = *l.WrittenOffAt
 	}
 	accrue(&c, asOf)
 	refresh(&c, asOf)
