@@ -53,3 +53,34 @@ func TestSubCentPrecision(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateLoanMoneyRejectsCorruptPersistedAmounts(t *testing.T) {
+	tests := []struct {
+		name string
+		loan Loan
+	}{
+		{name: "negative principal", loan: Loan{Principal: -1}},
+		{name: "infinite writeoff", loan: Loan{WriteOffAmount: math.Inf(1)}},
+		{name: "invalid schedule amount", loan: Loan{Schedule: []Installment{{Number: 1, PenaltyAccrued: math.NaN()}}}},
+		{name: "negative repayment", loan: Loan{Repayments: []Repayment{{Amount: -0.01}}}},
+		{name: "overflowing allocation", loan: Loan{Repayments: []Repayment{{Amount: 1, Allocations: []Allocation{{Principal: 1e300}}}}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := validateLoanMoney(&tt.loan); err == nil {
+				t.Fatal("expected invalid persisted monetary data to be rejected")
+			}
+		})
+	}
+}
+
+func TestValidateLoanMoneyAcceptsCentPrecisionValues(t *testing.T) {
+	loan := Loan{
+		Principal: 100.01,
+		Schedule: []Installment{{Principal: 100.01, Total: 105.55, Interest: 5.54, Outstanding: 105.55}},
+		Repayments: []Repayment{{Amount: 5.55, Allocations: []Allocation{{Principal: 0.01, Interest: 5.54}}}},
+	}
+	if err := validateLoanMoney(&loan); err != nil {
+		t.Fatalf("valid cent amounts rejected: %v", err)
+	}
+}
