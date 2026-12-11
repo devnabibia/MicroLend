@@ -336,10 +336,12 @@ func toMinorUnits(v float64) (int64, error) {
 		return 0, errors.New("money amount must be finite")
 	}
 	scaled := v * 100
-	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled > float64(math.MaxInt64)-1 || scaled < float64(math.MinInt64)+1 {
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled >= float64(math.MaxInt64) || scaled < float64(math.MinInt64) {
 		return 0, errors.New("money amount is outside the supported range")
 	}
-	return int64(math.Round(scaled)), nil
+	// A tiny sign-aware epsilon compensates for binary representation of
+	// decimal half-cent inputs such as 1.005 without changing cent values.
+	return int64(math.Round(scaled + math.Copysign(1e-9, scaled))), nil
 }
 
 func fromMinorUnits(cents int64) float64 {
