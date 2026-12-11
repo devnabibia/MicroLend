@@ -46,6 +46,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
@@ -358,6 +359,15 @@ func decode(r *http.Request, v any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("invalid JSON body: %v", err)
+	}
+	// Reject a second JSON value or trailing garbage. Accepting only one
+	// complete document keeps request parsing deterministic and auditable.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("invalid JSON body: multiple JSON values are not allowed")
+		}
 		return fmt.Errorf("invalid JSON body: %v", err)
 	}
 	return nil
@@ -685,16 +695,37 @@ func spa(dir string) http.Handler {
 	})
 }
 
-// cors allows the React dev server (or any origin listed in CORS_ORIGIN) to call the API.
+// cors permits only explicitly configured browser origins. An empty
+// CORS_ORIGIN keeps the default same-origin deployment model.
 func cors(next http.Handler) http.Handler {
-	origin := os.Getenv("CORS_ORIGIN")
-	if origin == "" {
-		origin = "*"
+	allowed := make(map[string]struct{})
+	for _, value := range strings.Split(os.Getenv("CORS_ORIGIN"), ",") {
+		if origin := strings.TrimSpace(value); origin != "" {
+			allowed[origin] = struct{}{}
+		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		_, permitted := allowed[origin]
+		if origin != "" {
+			w.Header().Add("Vary", "Origin")
+		}
+		if origin != "" && !permitted {
+			if r.Method == http.MethodOptions {
+				http.Error(w, "origin not allowed", http.StatusForbidden)
+				return
+			}
+			// Requests without the CORS response header cannot be read by
+			// browser JavaScript from an untrusted origin.
+			next.ServeHTTP(w, r)
+			return
+		}
+		if origin != "" && permitted {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			w.Header().Set("Access-Control-Max-Age", "600")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -1467,6 +1498,15 @@ func main() {
 		log.Printf("created initial admin account %q - change this password immediately (set ADMIN_PASSWORD to choose one)", user)
 	}
 	srv := NewServer(st, loadSecret())
+	httpServer := &http.Server{
+		Addr:              ":" + port,
+		Handler:           srv.handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 	log.Printf("Microfinance Loan API listening on :%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, srv.handler()))
+	log.Fatal(httpServer.ListenAndServe())
 }
