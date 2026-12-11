@@ -1,8 +1,16 @@
+databases:
+  - name: microlend-db
+    databaseName: microlend
+    user: microlend
+    plan: free
+    region: frankfurt
+
 services:
   - type: web
     name: microlend
     runtime: docker
     plan: free
+    region: frankfurt
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     envVars:
@@ -10,12 +18,10 @@ services:
         value: "8080"
       - key: STATIC_DIR
         value: /app/frontend/dist
-      - key: FIREBASE_PROJECT_ID
-        sync: false
-      - key: FIREBASE_SERVICE_ACCOUNT_JSON
-        sync: false
-      - key: DATA_FILE
-        value: /data/data.json
+      - key: DATABASE_URL
+        fromDatabase:
+          name: microlend-db
+          property: connectionString
       - key: APP_ENV
         value: production
       - key: ADMIN_USERNAME
