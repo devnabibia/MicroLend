@@ -12,7 +12,7 @@ WORKDIR /src/backend
 COPY backend/go.mod ./
 RUN go mod download
 COPY backend/ ./
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/microlend .
+RUN go mod tidy && go mod verify && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/microlend .
 
 FROM alpine:3.20
 RUN addgroup -S app && adduser -S app -G app && mkdir -p /app/frontend /data && chown -R app:app /data
