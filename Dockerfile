@@ -5,7 +5,7 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-FROM golang:1.22-alpine AS backend
+FROM golang:1.23-alpine AS backend
 WORKDIR /src/backend
 # Resolve and record dependency checksums before compiling. This also makes
 # Docker builds succeed when a repository checkout is missing go.sum.
