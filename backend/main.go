@@ -344,6 +344,11 @@ func toMinorUnits(v float64) (int64, error) {
 	return int64(math.Round(scaled + math.Copysign(1e-9, scaled))), nil
 }
 
+func maxInt64(a, b int64) int64 {
+	if a > b { return a }
+	return b
+}
+
 func fromMinorUnits(cents int64) float64 {
 	return float64(cents) / 100
 }
