@@ -46,6 +46,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net/http"
@@ -318,6 +319,9 @@ func (st *Store) load() error {
 		rec := snap.Loans[i]
 		l := rec.Loan
 		l.Schedule, l.Repayments = rec.Schedule, rec.Repayments
+		if err := validateLoanMoney(&l); err != nil {
+			return fmt.Errorf("invalid monetary data for loan %s: %w", l.ID, err)
+		}
 		st.loans[l.ID] = &l
 	}
 	return nil
@@ -327,7 +331,89 @@ func (st *Store) load() error {
 // Helpers
 // ---------------------------------------------------------------------------
 
-func round2(v float64) float64 { return math.Round(v*100) / 100 }
+// toMinorUnits converts a monetary amount to integer cents using the
+// application's explicit half-away-from-zero rounding rule. It rejects values
+// that cannot be represented safely in int64 cents.
+func toMinorUnits(v float64) (int64, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, errors.New("money amount must be finite")
+	}
+	scaled := v * 100
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled >= float64(math.MaxInt64) || scaled < float64(math.MinInt64) {
+		return 0, errors.New("money amount is outside the supported range")
+	}
+	// A tiny sign-aware epsilon compensates for binary representation of
+	// decimal half-cent inputs such as 1.005 without changing cent values.
+	return int64(math.Round(scaled + math.Copysign(1e-9, scaled))), nil
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b { return a }
+	return b
+}
+
+func fromMinorUnits(cents int64) float64 {
+	return float64(cents) / 100
+}
+
+func validateNonNegativeMoney(field string, value float64) error {
+	if value < 0 {
+		return fmt.Errorf("%s must not be negative", field)
+	}
+	if _, err := toMinorUnits(value); err != nil {
+		return fmt.Errorf("%s is not a valid monetary amount: %w", field, err)
+	}
+	if hasSubCentPrecision(value) {
+		return fmt.Errorf("%s contains fractions of a cent", field)
+	}
+	return nil
+}
+
+// validateLoanMoney prevents corrupt legacy snapshots from being loaded and
+// later silently treated as zero by cent-based reports or repayment logic.
+func validateLoanMoney(l *Loan) error {
+	if err := validateNonNegativeMoney("principal", l.Principal); err != nil { return err }
+	if err := validateNonNegativeMoney("write_off_amount", l.WriteOffAmount); err != nil { return err }
+	for i, in := range l.Schedule {
+		prefix := fmt.Sprintf("schedule[%d]", i)
+		for field, value := range map[string]float64{
+			"principal": in.Principal, "interest": in.Interest, "total": in.Total,
+			"paid_principal": in.PaidPrincipal, "paid_interest": in.PaidInterest,
+			"penalty_accrued": in.PenaltyAccrued, "penalty_paid": in.PenaltyPaid,
+			"outstanding": in.Outstanding,
+		} {
+			if err := validateNonNegativeMoney(prefix+"."+field, value); err != nil { return err }
+		}
+	}
+	for i, rp := range l.Repayments {
+		prefix := fmt.Sprintf("repayments[%d]", i)
+		if err := validateNonNegativeMoney(prefix+".amount", rp.Amount); err != nil { return err }
+		for j, allocation := range rp.Allocations {
+			ap := fmt.Sprintf("%s.allocations[%d]", prefix, j)
+			for field, value := range map[string]float64{
+				"penalty": allocation.Penalty, "interest": allocation.Interest, "principal": allocation.Principal,
+			} {
+				if err := validateNonNegativeMoney(ap+"."+field, value); err != nil { return err }
+			}
+		}
+	}
+	return nil
+}
+
+// round2 is retained at the JSON/storage boundary while financial operations
+// migrate incrementally to integer minor units.
+func round2(v float64) float64 {
+	cents, err := toMinorUnits(v)
+	if err != nil {
+		return v
+	}
+	return fromMinorUnits(cents)
+}
+
+func hasSubCentPrecision(v float64) bool {
+	rounded := round2(v)
+	return math.Abs(v-rounded) > 1e-8
+}
 
 func dateOnly(t time.Time) time.Time {
 	y, m, d := t.UTC().Date()
@@ -358,6 +444,15 @@ func decode(r *http.Request, v any) error {
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("invalid JSON body: %v", err)
+	}
+	// Reject a second JSON value or trailing garbage. Accepting only one
+	// complete document keeps request parsing deterministic and auditable.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return errors.New("invalid JSON body: multiple JSON values are not allowed")
+		}
 		return fmt.Errorf("invalid JSON body: %v", err)
 	}
 	return nil
@@ -400,35 +495,50 @@ func buildSchedule(l *Loan, start time.Time) []Installment {
 	n := l.TermInstallments
 	rp := l.AnnualInterestRate / 100 / periodsPerYear(l.Frequency)
 	sched := make([]Installment, 0, n)
-	balance := l.Principal
-
-	var emi float64
-	if l.InterestMethod == "reducing" && rp > 0 {
-		emi = l.Principal * rp / (1 - math.Pow(1+rp, -float64(n)))
+	principalCents, err := toMinorUnits(l.Principal)
+	if err != nil || n <= 0 {
+		return sched
 	}
+	balance := principalCents
+
+	var emiCents int64
+	if l.InterestMethod == "reducing" && rp > 0 {
+		emi := fromMinorUnits(principalCents) * rp / (1 - math.Pow(1+rp, -float64(n)))
+		if converted, conversionErr := toMinorUnits(emi); conversionErr == nil {
+			emiCents = converted
+		}
+	}
+	basePrincipal := principalCents / int64(n)
 
 	for i := 1; i <= n; i++ {
-		var principal, interest float64
+		var principal, interest int64
 		switch {
 		case l.InterestMethod == "flat":
-			principal = round2(l.Principal / float64(n))
-			interest = round2(l.Principal * rp)
+			principal = basePrincipal
+			if rp > 0 {
+				interest, _ = toMinorUnits(fromMinorUnits(principalCents) * rp)
+			}
 		case rp == 0:
-			principal = round2(l.Principal / float64(n))
+			principal = basePrincipal
 		default:
-			interest = round2(balance * rp)
-			principal = round2(emi - interest)
+			interest, _ = toMinorUnits(fromMinorUnits(balance) * rp)
+			principal = emiCents - interest
+			if principal < 0 {
+				principal = 0
+			}
 		}
-		if i == n { // absorb rounding differences in the last installment
-			principal = round2(balance)
+		if i == n {
+			principal = balance // absorb every division/EMI rounding remainder
 		}
-		balance = round2(balance - principal)
+		balance -= principal
+		if balance < 0 {
+			balance = 0
+		}
+		total := principal + interest
 		sched = append(sched, Installment{
-			Number:    i,
-			DueDate:   dueDate(start, l.Frequency, i),
-			Principal: principal,
-			Interest:  interest,
-			Total:     round2(principal + interest),
+			Number: i, DueDate: dueDate(start, l.Frequency, i),
+			Principal: fromMinorUnits(principal), Interest: fromMinorUnits(interest),
+			Total: fromMinorUnits(total),
 		})
 	}
 	return sched
@@ -440,51 +550,56 @@ func buildSchedule(l *Loan, start time.Time) []Installment {
 
 // accrue adds penalties to every overdue installment up to asOf (inclusive).
 // Penalty = unpaid (principal+interest) * daily rate * overdue days, capped at
-// PenaltyCapPercent of the installment total. It mutates l.Schedule, so call it
-// on a clone for read-only views.
+// PenaltyCapPercent of the installment total. Monetary arithmetic is performed
+// in integer cents; the percentage calculation is rounded once per accrual.
 func accrue(l *Loan, asOf time.Time) {
+	toCents := func(v float64) int64 {
+		n, err := toMinorUnits(v)
+		if err != nil { return 0 }
+		return n
+	}
 	for i := range l.Schedule {
 		in := &l.Schedule[i]
-		owed := round2(in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest)
-		if owed <= 0.004 {
-			continue
-		}
+		owed := toCents(in.Principal) + toCents(in.Interest) - toCents(in.PaidPrincipal) - toCents(in.PaidInterest)
+		if owed <= 0 { continue }
 		start := in.DueDate
-		if in.LastAccrual.After(start) {
-			start = in.LastAccrual
-		}
+		if in.LastAccrual.After(start) { start = in.LastAccrual }
 		days := int(asOf.Sub(start).Hours() / 24)
-		if days <= 0 {
-			continue
-		}
-		pen := owed * l.PenaltyRateDaily / 100 * float64(days)
-		maxPen := in.Total * l.PenaltyCapPercent / 100
-		if in.PenaltyAccrued+pen > maxPen {
-			pen = maxPen - in.PenaltyAccrued
-		}
-		if pen < 0 {
-			pen = 0
-		}
-		in.PenaltyAccrued = round2(in.PenaltyAccrued + pen)
+		if days <= 0 { continue }
+		pen, err := toMinorUnits(fromMinorUnits(owed) * l.PenaltyRateDaily / 100 * float64(days))
+		if err != nil || pen < 0 { pen = 0 }
+		maxPen, err := toMinorUnits(fromMinorUnits(toCents(in.Total)) * l.PenaltyCapPercent / 100)
+		if err != nil || maxPen < 0 { maxPen = 0 }
+		accrued := toCents(in.PenaltyAccrued)
+		if accrued+pen > maxPen { pen = maxPen-accrued }
+		if pen < 0 { pen = 0 }
+		in.PenaltyAccrued = fromMinorUnits(accrued + pen)
 		in.LastAccrual = start.AddDate(0, 0, days)
 	}
 }
 
-// refresh fills the derived fields (status, outstanding, days overdue).
+// refresh fills derived monetary fields and status using integer-cent comparisons.
 func refresh(l *Loan, asOf time.Time) {
+	toCents := func(v float64) int64 {
+		n, err := toMinorUnits(v)
+		if err != nil { return 0 }
+		return n
+	}
 	for i := range l.Schedule {
 		in := &l.Schedule[i]
-		piOwed := round2(in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest)
-		penOwed := round2(in.PenaltyAccrued - in.PenaltyPaid)
-		in.Outstanding = round2(piOwed + penOwed)
+		piOwed := toCents(in.Principal) + toCents(in.Interest) - toCents(in.PaidPrincipal) - toCents(in.PaidInterest)
+		penOwed := toCents(in.PenaltyAccrued) - toCents(in.PenaltyPaid)
+		if piOwed < 0 { piOwed = 0 }
+		if penOwed < 0 { penOwed = 0 }
+		in.Outstanding = fromMinorUnits(piOwed + penOwed)
 		in.DaysOverdue = 0
 		switch {
-		case piOwed <= 0.004 && penOwed <= 0.004:
+		case piOwed == 0 && penOwed == 0:
 			in.Status = "paid"
-		case piOwed > 0.004 && asOf.After(in.DueDate):
+		case piOwed > 0 && asOf.After(in.DueDate):
 			in.Status = "overdue"
 			in.DaysOverdue = int(asOf.Sub(in.DueDate).Hours() / 24)
-		case in.PaidPrincipal+in.PaidInterest > 0:
+		case toCents(in.PaidPrincipal)+toCents(in.PaidInterest) > 0:
 			in.Status = "partial"
 		default:
 			in.Status = "pending"
@@ -497,7 +612,7 @@ func view(l *Loan, asOf time.Time) *Loan {
 	c := *l
 	c.Schedule = append([]Installment(nil), l.Schedule...)
 	if l.WrittenOffAt != nil && asOf.After(*l.WrittenOffAt) {
-		asOf = *l.WrittenOffAt // penalties stop accruing once written off
+		asOf = *l.WrittenOffAt
 	}
 	accrue(&c, asOf)
 	refresh(&c, asOf)
@@ -533,49 +648,56 @@ type Tracking struct {
 func track(l *Loan, asOf time.Time) Tracking {
 	v := view(l, asOf)
 	t := Tracking{LoanID: v.ID, Status: v.Status, AsOf: asOf.Format("2006-01-02"), Principal: v.Principal}
-	var scheduledPI, paidPI float64
+	toCents := func(value float64) int64 {
+		cents, err := toMinorUnits(value)
+		if err != nil { return 0 }
+		return cents
+	}
+	var scheduledPI, paidPI int64
+	var principalOutstanding, interestOutstanding int64
+	var penaltyAccrued, penaltyPaid, arrears, totalPaid int64
 	for i := range v.Schedule {
 		in := v.Schedule[i]
-		scheduledPI += in.Principal + in.Interest
-		paidPI += in.PaidPrincipal + in.PaidInterest
-		t.PrincipalOutstanding += in.Principal - in.PaidPrincipal
-		t.InterestOutstanding += in.Interest - in.PaidInterest
-		t.PenaltyAccrued += in.PenaltyAccrued
-		t.PenaltyPaid += in.PenaltyPaid
-		if in.Status == "paid" {
-			t.PaidInstallments++
-		}
+		principal, interest := toCents(in.Principal), toCents(in.Interest)
+		paidPrincipal, paidInterest := toCents(in.PaidPrincipal), toCents(in.PaidInterest)
+		scheduledPI += principal + interest
+		paidPI += paidPrincipal + paidInterest
+		principalOutstanding += principal - paidPrincipal
+		interestOutstanding += interest - paidInterest
+		penaltyAccrued += toCents(in.PenaltyAccrued)
+		penaltyPaid += toCents(in.PenaltyPaid)
+		if in.Status == "paid" { t.PaidInstallments++ }
 		if in.Status == "overdue" {
 			t.OverdueInstallments++
-			t.ArrearsAmount += in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest
-			if in.DaysOverdue > t.MaxDaysOverdue {
-				t.MaxDaysOverdue = in.DaysOverdue
-			}
+			arrears += principal + interest - paidPrincipal - paidInterest
+			if in.DaysOverdue > t.MaxDaysOverdue { t.MaxDaysOverdue = in.DaysOverdue }
 		}
 		if t.NextDue == nil && in.Status != "paid" {
 			c := in
 			t.NextDue = &c
 		}
 	}
-	for _, r := range v.Repayments {
-		if r.Reversed {
-			continue
-		}
-		t.TotalPaid += r.Amount
-		p := r.PaidAt
+	for _, repayment := range v.Repayments {
+		if repayment.Reversed { continue }
+		totalPaid += toCents(repayment.Amount)
+		p := repayment.PaidAt
 		t.LastPaymentAt = &p
 	}
-	t.TotalScheduled = round2(scheduledPI)
-	t.PrincipalOutstanding = round2(t.PrincipalOutstanding)
-	t.InterestOutstanding = round2(t.InterestOutstanding)
-	t.PenaltyAccrued = round2(t.PenaltyAccrued)
-	t.PenaltyPaid = round2(t.PenaltyPaid)
-	t.PenaltyOutstanding = round2(t.PenaltyAccrued - t.PenaltyPaid)
-	t.TotalOutstanding = round2(t.PrincipalOutstanding + t.InterestOutstanding + t.PenaltyOutstanding)
-	t.ArrearsAmount = round2(t.ArrearsAmount)
-	t.TotalPaid = round2(t.TotalPaid)
+	if principalOutstanding < 0 { principalOutstanding = 0 }
+	if interestOutstanding < 0 { interestOutstanding = 0 }
+	penaltyOutstanding := penaltyAccrued - penaltyPaid
+	if penaltyOutstanding < 0 { penaltyOutstanding = 0 }
+	t.TotalScheduled = fromMinorUnits(scheduledPI)
+	t.PrincipalOutstanding = fromMinorUnits(principalOutstanding)
+	t.InterestOutstanding = fromMinorUnits(interestOutstanding)
+	t.PenaltyAccrued = fromMinorUnits(penaltyAccrued)
+	t.PenaltyPaid = fromMinorUnits(penaltyPaid)
+	t.PenaltyOutstanding = fromMinorUnits(penaltyOutstanding)
+	t.TotalOutstanding = fromMinorUnits(principalOutstanding + interestOutstanding + penaltyOutstanding)
+	t.ArrearsAmount = fromMinorUnits(arrears)
+	t.TotalPaid = fromMinorUnits(totalPaid)
 	if scheduledPI > 0 {
-		t.ProgressPercent = round2(paidPI / scheduledPI * 100)
+		t.ProgressPercent = round2(float64(paidPI) / float64(scheduledPI) * 100)
 	}
 	return t
 }
@@ -685,16 +807,37 @@ func spa(dir string) http.Handler {
 	})
 }
 
-// cors allows the React dev server (or any origin listed in CORS_ORIGIN) to call the API.
+// cors permits only explicitly configured browser origins. An empty
+// CORS_ORIGIN keeps the default same-origin deployment model.
 func cors(next http.Handler) http.Handler {
-	origin := os.Getenv("CORS_ORIGIN")
-	if origin == "" {
-		origin = "*"
+	allowed := make(map[string]struct{})
+	for _, value := range strings.Split(os.Getenv("CORS_ORIGIN"), ",") {
+		if origin := strings.TrimSpace(value); origin != "" {
+			allowed[origin] = struct{}{}
+		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", origin)
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		_, permitted := allowed[origin]
+		if origin != "" {
+			w.Header().Add("Vary", "Origin")
+		}
+		if origin != "" && !permitted {
+			if r.Method == http.MethodOptions {
+				http.Error(w, "origin not allowed", http.StatusForbidden)
+				return
+			}
+			// Requests without the CORS response header cannot be read by
+			// browser JavaScript from an untrusted origin.
+			next.ServeHTTP(w, r)
+			return
+		}
+		if origin != "" && permitted {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			w.Header().Set("Access-Control-Max-Age", "600")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -815,6 +958,33 @@ func (s *Server) borrowerLoans(w http.ResponseWriter, r *http.Request) {
 
 // ----- Loans ---------------------------------------------------------------
 
+// validateLoanApplicationTerms rejects non-finite and unsupported values before an
+// application can enter the approval queue. Monetary principal is stored in cents.
+func validateLoanApplicationTerms(principal, annualRate, penaltyRate, penaltyCap float64, term int, frequency, method string) error {
+	if _, err := toMinorUnits(principal); err != nil || principal <= 0 || hasSubCentPrecision(principal) {
+		return errors.New("principal must be a positive amount with cent precision")
+	}
+	if math.IsNaN(annualRate) || math.IsInf(annualRate, 0) || annualRate < 0 || annualRate > 200 {
+		return errors.New("annual_interest_rate must be between 0 and 200")
+	}
+	if term < 1 || term > 120 {
+		return errors.New("term_installments must be between 1 and 120")
+	}
+	if frequency != "weekly" && frequency != "biweekly" && frequency != "monthly" {
+		return errors.New("frequency must be weekly, biweekly or monthly")
+	}
+	if method != "flat" && method != "reducing" {
+		return errors.New("interest_method must be flat or reducing")
+	}
+	if math.IsNaN(penaltyRate) || math.IsInf(penaltyRate, 0) || penaltyRate < 0 || penaltyRate > 5 {
+		return errors.New("penalty_rate_daily must be between 0 and 5 (percent)")
+	}
+	if math.IsNaN(penaltyCap) || math.IsInf(penaltyCap, 0) || penaltyCap < 0 || penaltyCap > 500 {
+		return errors.New("penalty_cap_percent must be between 0 and 500")
+	}
+	return nil
+}
+
 func (s *Server) applyLoan(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		BorrowerID         string   `json:"borrower_id"`
@@ -845,27 +1015,8 @@ func (s *Server) applyLoan(w http.ResponseWriter, r *http.Request) {
 		penCap = *in.PenaltyCapPercent
 	}
 
-	switch {
-	case in.Principal <= 0:
-		writeErr(w, 400, "principal must be greater than 0")
-		return
-	case in.AnnualInterestRate < 0 || in.AnnualInterestRate > 200:
-		writeErr(w, 400, "annual_interest_rate must be between 0 and 200")
-		return
-	case in.TermInstallments < 1 || in.TermInstallments > 120:
-		writeErr(w, 400, "term_installments must be between 1 and 120")
-		return
-	case in.Frequency != "weekly" && in.Frequency != "biweekly" && in.Frequency != "monthly":
-		writeErr(w, 400, "frequency must be weekly, biweekly or monthly")
-		return
-	case in.InterestMethod != "flat" && in.InterestMethod != "reducing":
-		writeErr(w, 400, "interest_method must be flat or reducing")
-		return
-	case penRate < 0 || penRate > 5:
-		writeErr(w, 400, "penalty_rate_daily must be between 0 and 5 (percent)")
-		return
-	case penCap < 0 || penCap > 500:
-		writeErr(w, 400, "penalty_cap_percent must be between 0 and 500")
+	if err := validateLoanApplicationTerms(in.Principal, in.AnnualInterestRate, penRate, penCap, in.TermInstallments, in.Frequency, in.InterestMethod); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -1036,6 +1187,17 @@ func (s *Server) disburseLoan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "only approved loans can be disbursed (current status: "+string(l.Status)+")")
 		return
 	}
+	// An approved loan must carry its approval evidence and must not already
+	// contain disbursement metadata or a generated schedule. Fail closed if
+	// stored state is inconsistent rather than generating a second schedule.
+	if l.ApprovedAt == nil || strings.TrimSpace(l.ApprovedBy) == "" {
+		writeErr(w, 409, "loan approval evidence is incomplete; disbursement is unavailable")
+		return
+	}
+	if l.DisbursedAt != nil || len(l.Schedule) != 0 {
+		writeErr(w, 409, "loan already has disbursement data; manual reconciliation is required")
+		return
+	}
 	oldLoan := cloneLoanForRollback(l)
 	oldASeq := s.st.aSeq
 	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
@@ -1082,14 +1244,16 @@ func (s *Server) getSchedule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "schedule is generated when the loan is disbursed")
 		return
 	}
-	var totalInterest, totalPayable float64
+	var totalInterest, totalPayable int64
 	for _, in := range v.Schedule {
-		totalInterest += in.Interest
-		totalPayable += in.Total
+		interest, _ := toMinorUnits(in.Interest)
+		payable, _ := toMinorUnits(in.Total)
+		totalInterest += interest
+		totalPayable += payable
 	}
 	writeJSON(w, 200, map[string]any{
-		"loan_id": v.ID, "total_interest": round2(totalInterest),
-		"total_payable": round2(totalPayable), "installments": v.Schedule,
+		"loan_id": v.ID, "total_interest": fromMinorUnits(totalInterest),
+		"total_payable": fromMinorUnits(totalPayable), "installments": v.Schedule,
 	})
 }
 
@@ -1108,6 +1272,13 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "amount must be greater than 0")
 		return
 	}
+	if hasSubCentPrecision(in.Amount) {
+		writeErr(w, 400, "amount must not contain fractions of a cent")
+		return
+	}
+	// Normalize the accepted request once so all downstream allocation and
+	// persistence paths receive the same cent-precision value.
+	in.Amount = round2(in.Amount)
 	paidAt := today()
 	if in.PaidAt != "" {
 		d, err := parseDate(in.PaidAt)
@@ -1129,6 +1300,10 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "repayments can only be made on active loans (current status: "+string(l.Status)+")")
 		return
 	}
+	if l.DisbursedAt == nil {
+		writeErr(w, 409, "loan has no disbursement date; repayment recording is unavailable")
+		return
+	}
 	if paidAt.Before(*l.DisbursedAt) {
 		writeErr(w, 400, "paid_at cannot be before the disbursement date")
 		return
@@ -1143,12 +1318,24 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 	oldAuditLog := append([]AuditEntry(nil), s.st.auditLog...)
 	accrue(l, paidAt)
 	refresh(l, paidAt)
-	var totalOwed float64
+	var totalOwedCents int64
 	for _, inst := range l.Schedule {
-		totalOwed += inst.Outstanding
+		owedCents, err := toMinorUnits(inst.Outstanding)
+		if err != nil {
+			*l = oldLoan
+			s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+			s.st.auditLog = oldAuditLog
+			writeErr(w, 500, "loan outstanding balance is invalid")
+			return
+		}
+		totalOwedCents += owedCents
 	}
-	totalOwed = round2(totalOwed)
-	if in.Amount > totalOwed+0.004 {
+	amountCents, _ := toMinorUnits(in.Amount)
+	if amountCents > totalOwedCents {
+		totalOwed := fromMinorUnits(totalOwedCents)
+		*l = oldLoan
+		s.st.rSeq, s.st.aSeq = oldRepaymentSeq, oldAuditSeq
+		s.st.auditLog = oldAuditLog
 		writeErr(w, 422, fmt.Sprintf("amount exceeds total outstanding balance of %.2f", totalOwed))
 		return
 	}
@@ -1243,26 +1430,31 @@ func (s *Server) getPenalties(w http.ResponseWriter, r *http.Request) {
 		CapReached     bool    `json:"cap_reached"`
 	}
 	rows := []row{}
-	var accruedTotal, paidTotal float64
+	var accruedTotal, paidTotal int64
+	toCents := func(value float64) int64 {
+		cents, err := toMinorUnits(value)
+		if err != nil { return 0 }
+		return cents
+	}
 	for _, in := range v.Schedule {
 		if in.PenaltyAccrued == 0 && in.DaysOverdue == 0 {
 			continue
 		}
 		rows = append(rows, row{
 			Installment: in.Number, DueDate: in.DueDate.Format("2006-01-02"), DaysOverdue: in.DaysOverdue,
-			OverdueAmount:  round2(in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest),
+			OverdueAmount: fromMinorUnits(maxInt64(0, toCents(in.Principal)+toCents(in.Interest)-toCents(in.PaidPrincipal)-toCents(in.PaidInterest))),
 			PenaltyAccrued: in.PenaltyAccrued, PenaltyPaid: in.PenaltyPaid,
-			PenaltyDue: round2(in.PenaltyAccrued - in.PenaltyPaid),
-			CapReached: in.PenaltyAccrued >= round2(in.Total*v.PenaltyCapPercent/100),
+			PenaltyDue: fromMinorUnits(maxInt64(0, toCents(in.PenaltyAccrued)-toCents(in.PenaltyPaid))),
+			CapReached: toCents(in.PenaltyAccrued) >= toCents(fromMinorUnits(toCents(in.Total))*v.PenaltyCapPercent/100),
 		})
-		accruedTotal += in.PenaltyAccrued
-		paidTotal += in.PenaltyPaid
+		accruedTotal += toCents(in.PenaltyAccrued)
+		paidTotal += toCents(in.PenaltyPaid)
 	}
 	writeJSON(w, 200, map[string]any{
 		"loan_id": v.ID, "as_of": asOf.Format("2006-01-02"),
 		"penalty_rate_daily_percent": v.PenaltyRateDaily, "penalty_cap_percent": v.PenaltyCapPercent,
-		"total_accrued": round2(accruedTotal), "total_paid": round2(paidTotal),
-		"total_due": round2(accruedTotal - paidTotal), "installments": rows,
+		"total_accrued": fromMinorUnits(accruedTotal), "total_paid": fromMinorUnits(paidTotal),
+		"total_due": fromMinorUnits(maxInt64(0, accruedTotal-paidTotal)), "installments": rows,
 	})
 }
 
@@ -1314,42 +1506,44 @@ func (s *Server) portfolio(w http.ResponseWriter, r *http.Request) {
 	s.st.mu.RLock()
 	defer s.st.mu.RUnlock()
 
+	toCents := func(value float64) int64 {
+		cents, err := toMinorUnits(value)
+		if err != nil { return 0 }
+		return cents
+	}
 	counts := map[LoanStatus]int{}
-	var writtenOff float64
-	var disbursed, principalOut, interestOut, penOut, arrears, collected, par float64
+	var writtenOff, disbursed, principalOut, interestOut, penOut, arrears, collected, par int64
 	var atRisk int
 	for _, l := range s.st.loans {
 		counts[l.Status]++
 		if l.Status == StatusWrittenOff {
-			writtenOff += l.WriteOffAmount
+			writtenOff += toCents(l.WriteOffAmount)
 		}
-		if l.Status != StatusActive && l.Status != StatusCompleted {
-			continue
-		}
-		disbursed += l.Principal
+		if l.Status != StatusActive && l.Status != StatusCompleted { continue }
+		disbursed += toCents(l.Principal)
 		t := track(l, asOf)
-		collected += t.TotalPaid
+		collected += toCents(t.TotalPaid)
 		if l.Status == StatusActive {
-			principalOut += t.PrincipalOutstanding
-			interestOut += t.InterestOutstanding
-			penOut += t.PenaltyOutstanding
-			arrears += t.ArrearsAmount
+			principalOut += toCents(t.PrincipalOutstanding)
+			interestOut += toCents(t.InterestOutstanding)
+			penOut += toCents(t.PenaltyOutstanding)
+			arrears += toCents(t.ArrearsAmount)
 			if t.OverdueInstallments > 0 {
 				atRisk++
-				par += t.PrincipalOutstanding
+				par += toCents(t.PrincipalOutstanding)
 			}
 		}
 	}
 	parPct := 0.0
 	if principalOut > 0 {
-		parPct = round2(par / principalOut * 100)
+		parPct = round2(float64(par) / float64(principalOut) * 100)
 	}
 	writeJSON(w, 200, map[string]any{
 		"as_of": asOf.Format("2006-01-02"), "borrowers": len(s.st.borrowers),
-		"loans_by_status": counts, "total_disbursed": round2(disbursed),
-		"total_collected": round2(collected), "principal_outstanding": round2(principalOut),
-		"interest_outstanding": round2(interestOut), "penalty_outstanding": round2(penOut),
-		"arrears_amount": round2(arrears), "written_off_amount": round2(writtenOff), "loans_overdue": atRisk,
+		"loans_by_status": counts, "total_disbursed": fromMinorUnits(disbursed),
+		"total_collected": fromMinorUnits(collected), "principal_outstanding": fromMinorUnits(principalOut),
+		"interest_outstanding": fromMinorUnits(interestOut), "penalty_outstanding": fromMinorUnits(penOut),
+		"arrears_amount": fromMinorUnits(arrears), "written_off_amount": fromMinorUnits(writtenOff), "loans_overdue": atRisk,
 		"portfolio_at_risk_percent": parPct,
 	})
 }
@@ -1433,7 +1627,10 @@ func main() {
 		st.db = db
 		log.Printf("PostgreSQL persistence enabled")
 	} else {
-		log.Printf("WARNING: Firebase is not configured; using local JSON persistence")
+		if strings.EqualFold(os.Getenv("APP_ENV"), "production") {
+			log.Fatal("production requires persistent storage: configure DATABASE_URL or Firebase credentials; local JSON storage is not safe for production")
+		}
+		log.Printf("WARNING: no database configured; using local JSON persistence for development only")
 	}
 	if err := st.load(); err != nil {
 		log.Fatalf("loading application state: %v", err)
@@ -1467,6 +1664,15 @@ func main() {
 		log.Printf("created initial admin account %q - change this password immediately (set ADMIN_PASSWORD to choose one)", user)
 	}
 	srv := NewServer(st, loadSecret())
+	httpServer := &http.Server{
+		Addr:              ":" + port,
+		Handler:           srv.handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 	log.Printf("Microfinance Loan API listening on :%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, srv.handler()))
+	log.Fatal(httpServer.ListenAndServe())
 }

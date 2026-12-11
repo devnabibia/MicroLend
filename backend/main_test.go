@@ -146,6 +146,10 @@ func TestAPIFlow(t *testing.T) {
 	if code, _ := c.do("POST", "/api/loans/"+lid+"/disburse", manager, map[string]string{"date": "2026-01-01"}); code != 200 {
 		t.Fatalf("disburse want 200 got %d", code)
 	}
+	// A retry must not generate or persist a second disbursement.
+	if code, out := c.do("POST", "/api/loans/"+lid+"/disburse", manager, map[string]string{"date": "2026-01-02"}); code != 409 {
+		t.Fatalf("duplicate disbursement want 409 got %d: %v", code, out)
+	}
 
 	// Pay installment 1 (2600) on its due date: no penalty, exactly one installment cleared.
 	code, rep := c.do("POST", "/api/loans/"+lid+"/repayments", officer, map[string]any{"amount": 2600, "paid_at": "2026-02-01"})
