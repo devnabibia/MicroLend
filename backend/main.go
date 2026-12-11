@@ -1415,42 +1415,44 @@ func (s *Server) portfolio(w http.ResponseWriter, r *http.Request) {
 	s.st.mu.RLock()
 	defer s.st.mu.RUnlock()
 
+	toCents := func(value float64) int64 {
+		cents, err := toMinorUnits(value)
+		if err != nil { return 0 }
+		return cents
+	}
 	counts := map[LoanStatus]int{}
-	var writtenOff float64
-	var disbursed, principalOut, interestOut, penOut, arrears, collected, par float64
+	var writtenOff, disbursed, principalOut, interestOut, penOut, arrears, collected, par int64
 	var atRisk int
 	for _, l := range s.st.loans {
 		counts[l.Status]++
 		if l.Status == StatusWrittenOff {
-			writtenOff += l.WriteOffAmount
+			writtenOff += toCents(l.WriteOffAmount)
 		}
-		if l.Status != StatusActive && l.Status != StatusCompleted {
-			continue
-		}
-		disbursed += l.Principal
+		if l.Status != StatusActive && l.Status != StatusCompleted { continue }
+		disbursed += toCents(l.Principal)
 		t := track(l, asOf)
-		collected += t.TotalPaid
+		collected += toCents(t.TotalPaid)
 		if l.Status == StatusActive {
-			principalOut += t.PrincipalOutstanding
-			interestOut += t.InterestOutstanding
-			penOut += t.PenaltyOutstanding
-			arrears += t.ArrearsAmount
+			principalOut += toCents(t.PrincipalOutstanding)
+			interestOut += toCents(t.InterestOutstanding)
+			penOut += toCents(t.PenaltyOutstanding)
+			arrears += toCents(t.ArrearsAmount)
 			if t.OverdueInstallments > 0 {
 				atRisk++
-				par += t.PrincipalOutstanding
+				par += toCents(t.PrincipalOutstanding)
 			}
 		}
 	}
 	parPct := 0.0
 	if principalOut > 0 {
-		parPct = round2(par / principalOut * 100)
+		parPct = round2(float64(par) / float64(principalOut) * 100)
 	}
 	writeJSON(w, 200, map[string]any{
 		"as_of": asOf.Format("2006-01-02"), "borrowers": len(s.st.borrowers),
-		"loans_by_status": counts, "total_disbursed": round2(disbursed),
-		"total_collected": round2(collected), "principal_outstanding": round2(principalOut),
-		"interest_outstanding": round2(interestOut), "penalty_outstanding": round2(penOut),
-		"arrears_amount": round2(arrears), "written_off_amount": round2(writtenOff), "loans_overdue": atRisk,
+		"loans_by_status": counts, "total_disbursed": fromMinorUnits(disbursed),
+		"total_collected": fromMinorUnits(collected), "principal_outstanding": fromMinorUnits(principalOut),
+		"interest_outstanding": fromMinorUnits(interestOut), "penalty_outstanding": fromMinorUnits(penOut),
+		"arrears_amount": fromMinorUnits(arrears), "written_off_amount": fromMinorUnits(writtenOff), "loans_overdue": atRisk,
 		"portfolio_at_risk_percent": parPct,
 	})
 }
