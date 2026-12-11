@@ -328,7 +328,38 @@ func (st *Store) load() error {
 // Helpers
 // ---------------------------------------------------------------------------
 
-func round2(v float64) float64 { return math.Round(v*100) / 100 }
+// toMinorUnits converts a monetary amount to integer cents using the
+// application's explicit half-away-from-zero rounding rule. It rejects values
+// that cannot be represented safely in int64 cents.
+func toMinorUnits(v float64) (int64, error) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, errors.New("money amount must be finite")
+	}
+	scaled := v * 100
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled > float64(math.MaxInt64)-1 || scaled < float64(math.MinInt64)+1 {
+		return 0, errors.New("money amount is outside the supported range")
+	}
+	return int64(math.Round(scaled)), nil
+}
+
+func fromMinorUnits(cents int64) float64 {
+	return float64(cents) / 100
+}
+
+// round2 is retained at the JSON/storage boundary while financial operations
+// migrate incrementally to integer minor units.
+func round2(v float64) float64 {
+	cents, err := toMinorUnits(v)
+	if err != nil {
+		return v
+	}
+	return fromMinorUnits(cents)
+}
+
+func hasSubCentPrecision(v float64) bool {
+	rounded := round2(v)
+	return math.Abs(v-rounded) > 1e-8
+}
 
 func dateOnly(t time.Time) time.Time {
 	y, m, d := t.UTC().Date()
@@ -880,6 +911,9 @@ func (s *Server) applyLoan(w http.ResponseWriter, r *http.Request) {
 	case in.Principal <= 0:
 		writeErr(w, 400, "principal must be greater than 0")
 		return
+	case hasSubCentPrecision(in.Principal):
+		writeErr(w, 400, "principal must not contain fractions of a cent")
+		return
 	case in.AnnualInterestRate < 0 || in.AnnualInterestRate > 200:
 		writeErr(w, 400, "annual_interest_rate must be between 0 and 200")
 		return
@@ -1139,6 +1173,13 @@ func (s *Server) addRepayment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "amount must be greater than 0")
 		return
 	}
+	if hasSubCentPrecision(in.Amount) {
+		writeErr(w, 400, "amount must not contain fractions of a cent")
+		return
+	}
+	// Normalize the accepted request once so all downstream allocation and
+	// persistence paths receive the same cent-precision value.
+	in.Amount = round2(in.Amount)
 	paidAt := today()
 	if in.PaidAt != "" {
 		d, err := parseDate(in.PaidAt)
