@@ -1464,7 +1464,10 @@ func main() {
 		st.db = db
 		log.Printf("PostgreSQL persistence enabled")
 	} else {
-		log.Printf("WARNING: Firebase is not configured; using local JSON persistence")
+		if strings.EqualFold(os.Getenv("APP_ENV"), "production") {
+			log.Fatal("production requires persistent storage: configure DATABASE_URL or Firebase credentials; local JSON storage is not safe for production")
+		}
+		log.Printf("WARNING: no database configured; using local JSON persistence for development only")
 	}
 	if err := st.load(); err != nil {
 		log.Fatalf("loading application state: %v", err)
