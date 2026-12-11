@@ -1182,6 +1182,17 @@ func (s *Server) disburseLoan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "only approved loans can be disbursed (current status: "+string(l.Status)+")")
 		return
 	}
+	// An approved loan must carry its approval evidence and must not already
+	// contain disbursement metadata or a generated schedule. Fail closed if
+	// stored state is inconsistent rather than generating a second schedule.
+	if l.ApprovedAt == nil || strings.TrimSpace(l.ApprovedBy) == "" {
+		writeErr(w, 409, "loan approval evidence is incomplete; disbursement is unavailable")
+		return
+	}
+	if l.DisbursedAt != nil || len(l.Schedule) != 0 {
+		writeErr(w, 409, "loan already has disbursement data; manual reconciliation is required")
+		return
+	}
 	oldLoan := cloneLoanForRollback(l)
 	oldASeq := s.st.aSeq
 	oldAudit := append([]AuditEntry(nil), s.st.auditLog...)
