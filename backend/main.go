@@ -1176,14 +1176,16 @@ func (s *Server) getSchedule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "schedule is generated when the loan is disbursed")
 		return
 	}
-	var totalInterest, totalPayable float64
+	var totalInterest, totalPayable int64
 	for _, in := range v.Schedule {
-		totalInterest += in.Interest
-		totalPayable += in.Total
+		interest, _ := toMinorUnits(in.Interest)
+		payable, _ := toMinorUnits(in.Total)
+		totalInterest += interest
+		totalPayable += payable
 	}
 	writeJSON(w, 200, map[string]any{
-		"loan_id": v.ID, "total_interest": round2(totalInterest),
-		"total_payable": round2(totalPayable), "installments": v.Schedule,
+		"loan_id": v.ID, "total_interest": fromMinorUnits(totalInterest),
+		"total_payable": fromMinorUnits(totalPayable), "installments": v.Schedule,
 	})
 }
 
@@ -1344,26 +1346,31 @@ func (s *Server) getPenalties(w http.ResponseWriter, r *http.Request) {
 		CapReached     bool    `json:"cap_reached"`
 	}
 	rows := []row{}
-	var accruedTotal, paidTotal float64
+	var accruedTotal, paidTotal int64
+	toCents := func(value float64) int64 {
+		cents, err := toMinorUnits(value)
+		if err != nil { return 0 }
+		return cents
+	}
 	for _, in := range v.Schedule {
 		if in.PenaltyAccrued == 0 && in.DaysOverdue == 0 {
 			continue
 		}
 		rows = append(rows, row{
 			Installment: in.Number, DueDate: in.DueDate.Format("2006-01-02"), DaysOverdue: in.DaysOverdue,
-			OverdueAmount:  round2(in.Principal + in.Interest - in.PaidPrincipal - in.PaidInterest),
+			OverdueAmount: fromMinorUnits(maxInt64(0, toCents(in.Principal)+toCents(in.Interest)-toCents(in.PaidPrincipal)-toCents(in.PaidInterest))),
 			PenaltyAccrued: in.PenaltyAccrued, PenaltyPaid: in.PenaltyPaid,
-			PenaltyDue: round2(in.PenaltyAccrued - in.PenaltyPaid),
-			CapReached: in.PenaltyAccrued >= round2(in.Total*v.PenaltyCapPercent/100),
+			PenaltyDue: fromMinorUnits(maxInt64(0, toCents(in.PenaltyAccrued)-toCents(in.PenaltyPaid))),
+			CapReached: toCents(in.PenaltyAccrued) >= toCents(fromMinorUnits(toCents(in.Total))*v.PenaltyCapPercent/100),
 		})
-		accruedTotal += in.PenaltyAccrued
-		paidTotal += in.PenaltyPaid
+		accruedTotal += toCents(in.PenaltyAccrued)
+		paidTotal += toCents(in.PenaltyPaid)
 	}
 	writeJSON(w, 200, map[string]any{
 		"loan_id": v.ID, "as_of": asOf.Format("2006-01-02"),
 		"penalty_rate_daily_percent": v.PenaltyRateDaily, "penalty_cap_percent": v.PenaltyCapPercent,
-		"total_accrued": round2(accruedTotal), "total_paid": round2(paidTotal),
-		"total_due": round2(accruedTotal - paidTotal), "installments": rows,
+		"total_accrued": fromMinorUnits(accruedTotal), "total_paid": fromMinorUnits(paidTotal),
+		"total_due": fromMinorUnits(maxInt64(0, accruedTotal-paidTotal)), "installments": rows,
 	})
 }
 
